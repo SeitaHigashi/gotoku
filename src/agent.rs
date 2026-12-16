@@ -1,11 +1,22 @@
 //! The tool loop: LLM <-> tools until the model stops calling tools, calls `done`, or hits max steps.
+//!
+//! Besides running tools, the loop carries the guards that keep a small model on track; each can be
+//! turned off in [`LoopConfig`]:
+//!
+//! - repair of malformed calls ([`crate::repair`]), counted in [`Outcome::repairs`]
+//! - argument checks against the tool's schema, with the expected shape in the error ([`check_args`])
+//! - a block on the same call repeated again and again ([`LoopConfig::max_repeats`])
+//! - clipping of long tool results and masking of old ones ([`crate::context`])
+//! - short notes: rounds left, an empty reply, arguments cut off by the length limit ([`LoopConfig::coach`])
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::llm::{Delta, Llm, Message, Part, Reply, ToolCall, Usage};
-use crate::tool::{function, parse_args, Output, Toolbox};
+use crate::context::{approx_tokens, clip, mask_observations};
+use crate::llm::{Content, Delta, Llm, Message, Part, Reply, ToolCall, Usage};
+use crate::repair::{calls_from_text, match_name, repair_args};
+use crate::tool::{check_args, function, opt_str, parse_args, Output, Toolbox};
 
 pub struct LoopConfig {
     pub max_steps: usize,
@@ -15,37 +26,74 @@ pub struct LoopConfig {
     /// `Some(note)`: the note goes back as a user message and the loop goes on, so only `done` (or
     /// `max_steps`) ends the turn; use it when the model answers through a tool such as `reply`.
     pub nudge: Option<String>,
+    /// A call with the same name and arguments as the `max_repeats` calls right before it is not run;
+    /// the model gets an error telling it to change course. 0 turns the block off. Repeat blocking is the
+    /// guard that mattered most for sub-1B models in arXiv 2611.21407.
+    pub max_repeats: usize,
+    /// Repair malformed calls: arguments in a fence or among prose, trailing commas, near-miss tool
+    /// names, and calls written as text (`<tool_call>` blocks). See [`crate::repair`].
+    pub repair: bool,
+    /// Each tool result is clipped to this many chars, keeping head and tail. 0: no limit.
+    pub max_result_chars: usize,
+    /// Once the context passes this many tokens (from the server's usage when reported, else
+    /// estimated), older tool results and images are replaced by short notes. `None`: never.
+    pub context_budget: Option<usize>,
+    /// Tool results kept whole when masking.
+    pub keep_recent: usize,
+    /// Short `(system)` notes that steer a small model: two rounds before `max_steps`, after an empty
+    /// reply (once per turn), and when tool arguments were cut off by the output length limit.
+    pub coach: bool,
 }
 
 impl Default for LoopConfig {
     fn default() -> Self {
-        Self { max_steps: 15, done_tool: true, nudge: None }
+        Self {
+            max_steps: 15,
+            done_tool: true,
+            nudge: None,
+            max_repeats: 2,
+            repair: true,
+            max_result_chars: 8000,
+            context_budget: None,
+            keep_recent: 2,
+            coach: true,
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EndReason {
     NoToolCall,
     Done,
+    #[default]
     MaxSteps,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Outcome {
     pub end: EndReason,
     /// LLM rounds taken.
     pub steps: usize,
     /// Token usage summed over the rounds that reported it.
     pub usage: Usage,
-    /// (tool name, raw arguments) in call order.
+    /// (tool name, arguments) in call order, after any repair.
     pub calls: Vec<(String, String)>,
+    /// Calls the parser fixed (see [`LoopConfig::repair`]). Worth logging: a high count means the
+    /// model is struggling with the format.
+    pub repairs: usize,
+    /// Calls refused as repeats (see [`LoopConfig::max_repeats`]).
+    pub blocked: usize,
+    /// Messages whose content was masked to fit [`LoopConfig::context_budget`].
+    pub masked: usize,
+    /// The `summary` the model gave `done`.
+    pub summary: Option<String>,
 }
 
 /// How the app watches and steers a turn. Every method has a do-nothing default.
 #[async_trait]
 pub trait Hooks: Send {
     fn on_delta(&mut self, _d: Delta<'_>) {}
-    /// After each LLM round, before its tool calls run.
+    /// After each LLM round (and any repair), before its tool calls run.
     fn on_reply(&mut self, _r: &Reply) {}
     fn on_tool_start(&mut self, _call: &ToolCall, _args: &Value) {}
     fn on_tool_result(&mut self, _call: &ToolCall, _result: &Value, _images: usize) {}
@@ -70,6 +118,9 @@ pub const DECLINED: &str = "the user declined this action: do not retry it; say 
 /// A `nudge` for loops that answer through [`reply_schema`].
 pub const NUDGE: &str = "(system) Plain text is not a turn's end: answer the user with reply, keep working with the other tools, and call done when finished.";
 
+/// Sent once per turn after a reply with neither text nor a tool call.
+pub const EMPTY_REPLY: &str = "(system) Your last reply was empty. Answer the user, or call a tool.";
+
 /// A `reply` tool: the model's words to the user. The caller adds it to its [`Toolbox`] (it decides how
 /// the text is shown) and usually sets [`LoopConfig::nudge`], so the loop keeps going after a reply.
 pub fn reply_schema() -> Value {
@@ -81,8 +132,38 @@ pub fn reply_schema() -> Value {
     )
 }
 
+/// The `done` tool. It takes one required string: small models break the format of a tool with no
+/// arguments far more often (93% vs 0% for a `finish` tool in Kompally & Sethuraman, NeurIPS 2026
+/// SLM-Agents workshop). The loop still accepts `done` with any arguments.
 pub fn done_schema() -> Value {
-    function("done", "End the turn. Call it once the user's request is handled and you have written your reply.", json!({}), &[])
+    function(
+        "done",
+        "End the turn. Call it once the user's request is handled and you have written your reply.",
+        json!({"summary": {"type": "string", "description": "one short line on what you did (for the log; the user does not see it)"}}),
+        &["summary"],
+    )
+}
+
+fn steps_left_note(cfg: &LoopConfig, left: usize) -> String {
+    let finish = match (&cfg.nudge, cfg.done_tool) {
+        (Some(_), true) => "send your answer with reply, then call done",
+        (_, true) => "give your answer and call done",
+        _ => "give your answer",
+    };
+    format!("(system) {left} rounds left in this turn: stop exploring; {finish}.")
+}
+
+/// Adds a `(system)` note as a user message, or to the end of the last message when that is already a
+/// plain user message: chat templates with strict role alternation reject two user turns in a row.
+fn push_note(msgs: &mut Vec<Message>, note: String) {
+    if let Some(Message { role, content: Some(Content::Text(t)), .. }) = msgs.last_mut() {
+        if role == "user" {
+            t.push_str("\n\n");
+            t.push_str(&note);
+            return;
+        }
+    }
+    msgs.push(Message::new("user", note));
 }
 
 /// Runs one turn on `msgs` (system prompt and conversation so far), appending every reply and tool result.
@@ -98,9 +179,34 @@ pub async fn run<C: Send, H: Hooks>(
     if cfg.done_tool {
         schemas.push(done_schema());
     }
-    let mut out = Outcome { end: EndReason::MaxSteps, steps: 0, usage: Usage::default(), calls: Vec::new() };
-    for _ in 0..cfg.max_steps {
-        let reply = {
+    let known: Vec<String> = schemas.iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect();
+    let schema_tokens = serde_json::to_string(&schemas).map_or(0, |s| s.len() / 3);
+    let mut out = Outcome::default();
+    // (messages already counted, tokens they took) from the server's last usage report
+    let mut counted: Option<(usize, usize)> = None;
+    let mut last_call: Option<(String, Value)> = None;
+    let mut streak = 0usize;
+    let mut empty_noted = false;
+    for step in 0..cfg.max_steps {
+        if let Some(budget) = cfg.context_budget {
+            let est = match counted {
+                Some((n, t)) if n <= msgs.len() => t + approx_tokens(&msgs[n..]),
+                _ => approx_tokens(msgs) + schema_tokens,
+            };
+            if est > budget {
+                let k = mask_observations(msgs, cfg.keep_recent);
+                if k > 0 {
+                    tracing::debug!(est, budget, masked = k, "masked old observations");
+                    out.masked += k;
+                    counted = None;
+                }
+            }
+        }
+        let left = cfg.max_steps - step;
+        if cfg.coach && cfg.max_steps >= 4 && left == 2 {
+            push_note(msgs, steps_left_note(cfg, left));
+        }
+        let mut reply = {
             let mut cb = |d: Delta<'_>| hooks.on_delta(d);
             llm.chat(msgs, &schemas, &mut cb).await?
         };
@@ -109,11 +215,40 @@ pub async fn run<C: Send, H: Hooks>(
             out.usage.prompt_tokens += u.prompt_tokens;
             out.usage.completion_tokens += u.completion_tokens;
             out.usage.total_tokens += u.total_tokens;
+            counted = Some((msgs.len() + 1, (u.prompt_tokens + u.completion_tokens) as usize));
+        }
+        if cfg.repair {
+            out.repairs += repair_reply(&mut reply.message, &known);
+        }
+        let cut_off = reply.finish_reason.as_deref() == Some("length");
+        // Parse every call's arguments now, then keep only valid JSON in the history: servers such as
+        // llama.cpp parse earlier calls' arguments when they render the prompt, and fail on bad ones.
+        let calls = reply.message.tool_calls.clone().unwrap_or_default();
+        let parsed: Vec<Result<Value, String>> = calls
+            .iter()
+            .map(|c| {
+                parse_args(&c.function.arguments).map_err(|e| {
+                    let hint = if cut_off { "; your output hit the length limit and cut the arguments off: make the call shorter" } else { "" };
+                    format!("{e}{hint}; you sent: {}", crate::text::truncate(&c.function.arguments, 200))
+                })
+            })
+            .collect();
+        if let Some(tc) = &mut reply.message.tool_calls {
+            for (c, p) in tc.iter_mut().zip(&parsed) {
+                if p.is_err() {
+                    c.function.arguments = "{}".into();
+                }
+            }
         }
         hooks.on_reply(&reply);
-        let calls = reply.message.tool_calls.clone().unwrap_or_default();
+        let empty = calls.is_empty() && reply.message.text().trim().is_empty();
         msgs.push(reply.message);
         if calls.is_empty() {
+            if cfg.coach && empty && !empty_noted {
+                empty_noted = true;
+                msgs.push(Message::new("user", EMPTY_REPLY));
+                continue;
+            }
             if let Some(note) = &cfg.nudge {
                 msgs.push(Message::new("user", note.clone()));
                 continue;
@@ -127,10 +262,18 @@ pub async fn run<C: Send, H: Hooks>(
         }
         let mut ended = false;
         let mut images: Vec<(String, Vec<Part>)> = Vec::new();
-        for c in &calls {
+        for (c, args) in calls.iter().zip(parsed) {
             out.calls.push((c.function.name.clone(), c.function.arguments.clone()));
+            let key = (c.function.name.clone(), args.clone().unwrap_or_else(Value::String));
+            if last_call.as_ref() == Some(&key) {
+                streak += 1;
+            } else {
+                last_call = Some(key);
+                streak = 1;
+            }
             let (value, imgs) = if cfg.done_tool && c.function.name == "done" {
-                hooks.on_tool_start(c, &json!({}));
+                out.summary = args.as_ref().ok().and_then(|a| opt_str(a, "summary")).map(String::from);
+                hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
                 match hooks.refuse_end() {
                     Some(why) => (json!({"error": why}), Vec::new()),
                     None => {
@@ -138,12 +281,22 @@ pub async fn run<C: Send, H: Hooks>(
                         (json!({"ok": true}), Vec::new())
                     }
                 }
+            } else if cfg.max_repeats > 0 && streak > cfg.max_repeats {
+                out.blocked += 1;
+                let n = streak - 1;
+                let why = format!(
+                    "not run: this exact {} call already ran {n} times in a row and its result is above. Do not repeat it: change the arguments, use another tool, or finish.",
+                    c.function.name
+                );
+                (json!({"error": why}), Vec::new())
             } else {
-                let o = dispatch(tools, ctx, hooks, c).await;
+                let o = dispatch(tools, ctx, hooks, c, args, &known).await;
                 (o.value, o.images)
             };
             hooks.on_tool_result(c, &value, imgs.len());
-            msgs.push(Message::tool_result(&c.id, value.to_string()));
+            let text = value.to_string();
+            let text = if cfg.max_result_chars > 0 { clip(&text, cfg.max_result_chars) } else { text };
+            msgs.push(Message::tool_result(&c.id, text));
             if !imgs.is_empty() {
                 images.push((c.function.name.clone(), imgs));
             }
@@ -151,7 +304,7 @@ pub async fn run<C: Send, H: Hooks>(
         if !images.is_empty() {
             let mut parts = Vec::new();
             for (name, imgs) in images {
-                parts.push(Part::Text { text: format!("[images returned by {name}]") });
+                parts.push(Part::Text { text: format!("{}{name}]", crate::context::TOOL_IMAGES) });
                 parts.extend(imgs);
             }
             msgs.push(Message::with_parts("user", parts));
@@ -165,17 +318,51 @@ pub async fn run<C: Send, H: Hooks>(
     Ok(out)
 }
 
+/// Fixes what [`crate::repair`] can in one reply; returns how many calls it changed.
+fn repair_reply(m: &mut Message, known: &[String]) -> usize {
+    let mut n = 0;
+    if m.tool_calls.as_ref().is_none_or(Vec::is_empty) {
+        if let Some((calls, rest)) = calls_from_text(&m.text(), known) {
+            tracing::debug!(calls = calls.len(), "recovered tool calls written as text");
+            n += calls.len();
+            m.tool_calls = Some(calls);
+            m.content = Some(Content::Text(rest));
+        }
+    }
+    for c in m.tool_calls.iter_mut().flatten() {
+        let mut fixed = false;
+        if !known.contains(&c.function.name) {
+            if let Some(k) = match_name(&c.function.name, known) {
+                c.function.name = k.to_string();
+                fixed = true;
+            }
+        }
+        if let Some(a) = repair_args(&c.function.arguments) {
+            c.function.arguments = a;
+            fixed = true;
+        }
+        if fixed {
+            tracing::debug!(tool = %c.function.name, "repaired a tool call");
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
-async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mut H, c: &ToolCall) -> Output {
+async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mut H, c: &ToolCall, args: Result<Value, String>, known: &[String]) -> Output {
     let err = |e: String| Output::from(json!({"error": e}));
     let Some(tool) = tools.get(&c.function.name) else {
-        return err(format!("unknown tool: {}", c.function.name));
+        return err(format!("unknown tool: {}; the tools are: {}", c.function.name, known.join(", ")));
     };
-    let args = match parse_args(&c.function.arguments) {
+    let args = match args {
         Ok(a) => a,
-        Err(e) => return err(e.to_string()),
+        Err(e) => return err(format!("{e}; expected arguments like {}", crate::tool::example_args(&tool.schema()))),
     };
     hooks.on_tool_start(c, &args);
+    if let Err(e) = check_args(&tool.schema(), &args) {
+        return err(e);
+    }
     if tool.needs_approval(&args) && !hooks.approve(c, &args).await {
         return err(DECLINED.into());
     }
@@ -279,7 +466,7 @@ mod tests {
         let llm = ScriptedLlm::new(vec![reply(vec![call("risky", json!({}))]), reply(vec![call("risky", json!({}))]), text("ok")]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
         let mut h = Rec::default();
-        run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { max_steps: 1, done_tool: false, nudge: None }).await.unwrap();
+        run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { max_steps: 1, done_tool: false, ..Default::default() }).await.unwrap();
         assert!(ctx.is_empty(), "declined tool must not run");
         assert!(msgs[1].text().contains("declined"));
 
@@ -302,7 +489,7 @@ mod tests {
             }]),
         ]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_steps: 2, done_tool: true, nudge: None }).await.unwrap();
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_steps: 2, ..Default::default() }).await.unwrap();
         assert_eq!(o.end, EndReason::MaxSteps);
         assert!(msgs[1].text().contains("unknown tool: nope"));
         assert!(msgs[3].text().contains("invalid arguments JSON"));
@@ -318,5 +505,122 @@ mod tests {
         assert_eq!(o.steps, 3);
         assert_eq!(msgs[1].role, "user");
         assert_eq!(msgs[1].text(), NUDGE);
+    }
+
+    #[tokio::test]
+    async fn repeated_calls_are_blocked() {
+        let same = || reply(vec![call("add", json!({"note": "a"}))]);
+        let llm = ScriptedLlm::new(vec![same(), same(), same(), reply(vec![call("add", json!({"note": "b"}))]), text("ok")]);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert_eq!(ctx, ["a", "a", "b"], "the third identical call does not run");
+        assert_eq!(o.blocked, 1);
+        assert!(msgs[5].text().contains("already ran 2 times in a row"), "{}", msgs[5].text());
+
+        let llm = ScriptedLlm::new(vec![same(), same(), same(), text("ok")]);
+        let mut ctx = Vec::new();
+        run(&llm, &mut vec![], &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_repeats: 0, ..Default::default() }).await.unwrap();
+        assert_eq!(ctx.len(), 3, "0 turns the block off");
+    }
+
+    #[tokio::test]
+    async fn malformed_calls_are_repaired_and_counted() {
+        let fenced = ToolCall {
+            id: "x".into(),
+            kind: "function".into(),
+            function: crate::llm::FunctionCall { name: "Add".into(), arguments: "```json\n{\"note\": \"a\",}\n```".into() },
+        };
+        let llm = ScriptedLlm::new(vec![
+            reply(vec![fenced]),
+            text("<tool_call>{\"name\": \"add\", \"arguments\": {\"note\": \"b\"}}</tool_call>"),
+            text("<tool_call>{\"name\": \"done\", \"arguments\": {\"summary\": \"added two\"}}</tool_call>"),
+        ]);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert_eq!(ctx, ["a", "b"]);
+        assert_eq!(o.repairs, 3);
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(o.summary.as_deref(), Some("added two"));
+        assert_eq!(msgs[0].tool_calls.as_ref().unwrap()[0].function.arguments, r#"{"note":"a"}"#, "history holds the repaired call");
+
+        let mut ctx = Vec::new();
+        let raw = ToolCall {
+            id: "y".into(),
+            kind: "function".into(),
+            function: crate::llm::FunctionCall { name: "add".into(), arguments: "```{\"note\":\"z\"}```".into() },
+        };
+        let llm2 = ScriptedLlm::new(vec![reply(vec![raw]), text("ok")]);
+        let o = run(&llm2, &mut vec![], &tools(), &mut ctx, &mut NoHooks, &LoopConfig { repair: false, ..Default::default() }).await.unwrap();
+        assert!(ctx.is_empty() && o.repairs == 0, "repair off leaves the call broken");
+    }
+
+    #[tokio::test]
+    async fn bad_arguments_are_explained_and_kept_out_of_history() {
+        let broken =
+            ToolCall { id: "x".into(), kind: "function".into(), function: crate::llm::FunctionCall { name: "add".into(), arguments: "{note: a".into() } };
+        let llm = ScriptedLlm::new(vec![reply(vec![broken]), reply(vec![call("add", json!({"text": "a"}))]), text("ok")]);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert!(ctx.is_empty());
+        assert_eq!(msgs[0].tool_calls.as_ref().unwrap()[0].function.arguments, "{}", "servers re-parse history");
+        let e = msgs[1].text();
+        assert!(e.contains("invalid arguments JSON") && e.contains("you sent: {note: a") && e.contains(r#"{\"note\": \"<string>\"}"#), "{e}");
+        let e = msgs[3].text();
+        assert!(e.contains(r#"missing required argument \"note\""#), "{e}");
+    }
+
+    #[tokio::test]
+    async fn coach_notes_rounds_left_and_an_empty_reply() {
+        let llm = ScriptedLlm::new(vec![
+            text(""),
+            reply(vec![call("add", json!({"note": "1"}))]),
+            reply(vec![call("add", json!({"note": "2"}))]),
+            reply(vec![call("add", json!({"note": "3"}))]),
+        ]);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_steps: 4, ..Default::default() }).await.unwrap();
+        assert_eq!(o.end, EndReason::MaxSteps);
+        assert_eq!(msgs[1].text(), EMPTY_REPLY);
+        let note = msgs.iter().find(|m| m.text().contains("rounds left")).unwrap();
+        assert_eq!(note.text(), "(system) 2 rounds left in this turn: stop exploring; give your answer and call done.");
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen[2].0.last().unwrap().text().contains("2 rounds left"), "the note comes right before round 3");
+    }
+
+    #[test]
+    fn notes_join_a_user_message_instead_of_following_it() {
+        let mut msgs = vec![Message::new("user", NUDGE)];
+        push_note(&mut msgs, "(system) b".into());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text(), format!("{NUDGE}\n\n(system) b"));
+        msgs.push(Message::tool_result("c", "{}".into()));
+        push_note(&mut msgs, "(system) c".into());
+        assert_eq!(msgs.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn long_results_are_clipped_and_old_ones_masked() {
+        struct Big;
+        #[async_trait]
+        impl Tool<Vec<String>> for Big {
+            fn schema(&self) -> Value {
+                function("big", "Big output.", json!({"i": {"type": "integer"}}), &[])
+            }
+            async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
+                Ok(json!({"text": "x".repeat(3000)}).into())
+            }
+        }
+        let mut t = Toolbox::new();
+        t.add(Big);
+        let llm = ScriptedLlm::new((0..4).map(|i| reply(vec![call("big", json!({"i": i}))])).chain([text("ok")]).collect());
+        let cfg = LoopConfig { max_result_chars: 1000, context_budget: Some(800), keep_recent: 1, ..Default::default() };
+        let mut msgs = vec![Message::new("user", "go")];
+        let o = run(&llm, &mut msgs, &t, &mut Vec::new(), &mut NoHooks, &cfg).await.unwrap();
+        assert!(o.masked >= 2, "{}", o.masked);
+        let results: Vec<String> = msgs.iter().filter(|m| m.role == "tool").map(Message::text).collect();
+        assert!(results[0].starts_with("[elided] older big output"));
+        assert!(results[3].contains("chars cut") && results[3].chars().count() < 1100, "{}", results[3]);
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen.iter().all(|(m, _)| approx_tokens(m) < 1200), "every request stays near the budget");
     }
 }

@@ -101,6 +101,69 @@ pub fn parse_args(raw: &str) -> Result<Value> {
     Ok(args)
 }
 
+/// Checks `args` against a function schema's `parameters`: required keys present (not null), and
+/// top-level values of the declared JSON type (`integer` and `number` also accept numeric strings, as
+/// [`opt_id`] does) and in `enum` when one is given. The error names the problem and shows the expected
+/// shape, so a small model can fix its next call instead of guessing (tool errors as instructions,
+/// Anthropic "Writing effective tools for agents", 2025).
+pub fn check_args(schema: &Value, args: &Value) -> std::result::Result<(), String> {
+    let params = &schema["function"]["parameters"];
+    let props = params["properties"].as_object();
+    let mut problems = Vec::new();
+    for key in params["required"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str) {
+        if args.get(key).is_none_or(Value::is_null) {
+            problems.push(format!("missing required argument \"{key}\""));
+        }
+    }
+    for (key, spec) in props.into_iter().flatten() {
+        let Some(v) = args.get(key).filter(|v| !v.is_null()) else { continue };
+        let numeric_str = v.as_str().is_some_and(|s| s.trim().parse::<f64>().is_ok());
+        let ok = match spec["type"].as_str() {
+            Some("string") => v.is_string(),
+            Some("integer") => v.is_i64() || v.is_u64() || numeric_str,
+            Some("number") => v.is_number() || numeric_str,
+            Some("boolean") => v.is_boolean(),
+            Some("array") => v.is_array(),
+            Some("object") => v.is_object(),
+            _ => true,
+        };
+        if !ok {
+            problems.push(format!("argument \"{key}\" must be a {}", spec["type"].as_str().unwrap_or("value")));
+        } else if let Some(allowed) = spec["enum"].as_array().filter(|a| !a.contains(v)) {
+            let list: Vec<String> = allowed.iter().map(Value::to_string).collect();
+            problems.push(format!("argument \"{key}\" must be one of {}", list.join(", ")));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{}; expected arguments like {}", problems.join("; "), example_args(schema)))
+}
+
+/// A one-line sketch of a function's arguments, e.g. `{"query": "<string>", "count": <integer>}`.
+pub fn example_args(schema: &Value) -> String {
+    let params = &schema["function"]["parameters"];
+    let required: Vec<&str> = params["required"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str).collect();
+    let fields: Vec<String> = params["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, spec)| {
+            let v = match spec["type"].as_str() {
+                Some("string") => match spec["enum"].as_array() {
+                    Some(e) => e.iter().map(Value::to_string).collect::<Vec<_>>().join("|"),
+                    None => "\"<string>\"".to_string(),
+                },
+                Some(t) => format!("<{t}>"),
+                None => "<value>".to_string(),
+            };
+            let opt = if required.contains(&k.as_str()) { "" } else { " (optional)" };
+            format!("\"{k}\": {v}{opt}")
+        })
+        .collect();
+    format!("{{{}}}", fields.join(", "))
+}
+
 pub fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| anyhow!("missing {key}"))
 }
@@ -154,6 +217,24 @@ mod tests {
         assert_eq!(opt_id(&a, "d").unwrap(), None);
         assert!(opt_id(&a, "e").is_err());
         assert_eq!(opt_str(&a, "d"), None);
+    }
+
+    #[test]
+    fn args_are_checked_against_the_schema() {
+        let s = function(
+            "search",
+            "Search.",
+            json!({"query": {"type": "string"}, "count": {"type": "integer"}, "mode": {"type": "string", "enum": ["web", "news"]}}),
+            &["query"],
+        );
+        assert!(check_args(&s, &json!({"query": "x"})).is_ok());
+        assert!(check_args(&s, &json!({"query": "x", "count": "3", "mode": "news"})).is_ok());
+        let e = check_args(&s, &json!({"count": 2.5, "mode": "blog"})).unwrap_err();
+        assert!(e.contains("missing required argument \"query\""), "{e}");
+        assert!(e.contains("\"count\" must be a integer"), "{e}");
+        assert!(e.contains("\"mode\" must be one of \"web\", \"news\""), "{e}");
+        assert!(e.ends_with(r#"expected arguments like {"count": <integer> (optional), "mode": "web"|"news" (optional), "query": "<string>"}"#), "{e}");
+        assert!(check_args(&s, &json!({"query": null})).is_err());
     }
 
     #[tokio::test]

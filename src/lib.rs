@@ -5,15 +5,19 @@
 //!
 //! - [`llm`]: OpenAI-compatible `/chat/completions` (hand-written wire types, streaming, images, tool calls)
 //! - [`tool`]: the [`tool::Tool`] trait, schema helpers and argument parsing
-//! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard)
+//! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard, repeat block, notes)
+//! - [`repair`]: bounded repair of malformed tool calls from small models
+//! - [`context`]: clipping tool results and masking old observations to fit a token budget
 //! - [`web`]: `web_search` (Brave) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
 //! - [`testing`]: a scripted LLM for unit tests without a model
 
 pub mod agent;
+pub mod context;
 pub mod llm;
 #[cfg(feature = "memory")]
 pub mod memory;
+pub mod repair;
 pub mod testing;
 pub mod text;
 pub mod tool;

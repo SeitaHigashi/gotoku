@@ -1,6 +1,6 @@
 [package]
 name = "gotoku"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Shared parts for small tool-calling agents on OpenAI-compatible LLMs: client, tool loop, web, memory"
 license = "MIT"
