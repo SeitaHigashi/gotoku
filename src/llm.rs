@@ -122,7 +122,11 @@ pub enum Delta<'a> {
     Reasoning(&'a str),
     /// A tool call's arguments so far (the whole JSON text received yet, not just the new piece), so a
     /// caller can show a `reply` tool's text as it streams (see [`crate::text::partial_json_str`]).
-    ToolArgs { index: usize, name: &'a str, args: &'a str },
+    ToolArgs {
+        index: usize,
+        name: &'a str,
+        args: &'a str,
+    },
 }
 
 #[async_trait]
@@ -145,6 +149,28 @@ pub struct OpenAiLlm {
     pub api_key: Option<String>,
     /// Ask for a streamed reply (SSE). Default true.
     pub stream: bool,
+    /// Retries of a request that failed before any reply arrived: HTTP 408 / 429 / 5xx, or no
+    /// connection. Free cloud tiers rate-limit often and local servers swap models; both pass with a
+    /// wait. Waits follow `Retry-After` when given (up to [`MAX_RETRY_WAIT`]), else 1, 2, 4… seconds.
+    /// Default 3; 0 turns retries off. A stream cut midway is never retried.
+    pub retries: u32,
+}
+
+/// The longest wait a retry takes; a `Retry-After` beyond it fails at once.
+pub const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn retryable(s: reqwest::StatusCode) -> bool {
+    matches!(s.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// The wait before retry `attempt` (from 0): `Retry-After` seconds if the server sent them, else
+/// exponential from one second.
+fn retry_wait(headers: Option<&reqwest::header::HeaderMap>, attempt: u32) -> std::time::Duration {
+    let given = headers.and_then(|h| h.get(reqwest::header::RETRY_AFTER)).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+    match given {
+        Some(secs) if secs >= 0.0 => std::time::Duration::from_secs_f64(secs.min(3600.0)),
+        _ => std::time::Duration::from_secs(1 << attempt.min(5)),
+    }
 }
 
 impl OpenAiLlm {
@@ -158,6 +184,7 @@ impl OpenAiLlm {
             tool_choice: None,
             api_key: None,
             stream: true,
+            retries: 3,
         })
     }
 
@@ -197,16 +224,35 @@ impl OpenAiLlm {
 #[async_trait]
 impl Llm for OpenAiLlm {
     async fn chat(&self, messages: &[Message], tools: &[Value], on_delta: &mut (dyn for<'d> FnMut(Delta<'d>) + Send)) -> Result<Reply> {
-        let mut req = self.client.post(format!("{}/chat/completions", self.base_url)).json(&self.body(messages, tools));
-        if let Some(k) = &self.api_key {
-            req = req.bearer_auth(k);
-        }
-        let mut resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            bail!("LLM returned HTTP {status}: {}", crate::text::truncate(&text, 2000));
-        }
+        let body = self.body(messages, tools);
+        let mut attempt = 0;
+        let mut resp = loop {
+            let mut req = self.client.post(format!("{}/chat/completions", self.base_url)).json(&body);
+            if let Some(k) = &self.api_key {
+                req = req.bearer_auth(k);
+            }
+            let wait = match req.send().await {
+                Ok(r) if r.status().is_success() => break r,
+                Ok(r) => {
+                    let status = r.status();
+                    let wait = retry_wait(Some(r.headers()), attempt);
+                    if attempt >= self.retries || !retryable(status) || wait > MAX_RETRY_WAIT {
+                        let text = r.text().await.unwrap_or_default();
+                        bail!("LLM returned HTTP {status}: {}", crate::text::truncate(&text, 2000));
+                    }
+                    tracing::warn!(%status, attempt, ?wait, "LLM request failed; retrying");
+                    wait
+                }
+                Err(e) if attempt < self.retries && e.is_connect() => {
+                    let wait = retry_wait(None, attempt);
+                    tracing::warn!(error = %e, attempt, ?wait, "LLM unreachable; retrying");
+                    wait
+                }
+                Err(e) => return Err(e.into()),
+            };
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+        };
         let is_sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("text/event-stream"));
         if !is_sse {
             let text = resp.text().await?;
@@ -511,6 +557,83 @@ mod tests {
         assert_eq!(v["content"][1], json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,YWJj"}}));
         assert_eq!(m.text(), "what is this");
         assert!(v.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn retry_waits() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_wait(Some(&h), 0), std::time::Duration::from_secs(1));
+        assert_eq!(retry_wait(None, 2), std::time::Duration::from_secs(4));
+        h.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_wait(Some(&h), 0), std::time::Duration::from_secs(7));
+        assert!(retryable(reqwest::StatusCode::TOO_MANY_REQUESTS) && !retryable(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    /// A server that answers each connection with the next canned HTTP response.
+    async fn serve(responses: Vec<String>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            for r in responses {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut got = Vec::new();
+                // read headers and the body named by content-length
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let t = String::from_utf8_lossy(&got).to_string();
+                    if let Some(end) = t.find("\r\n\r\n") {
+                        let len = t
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                s.write_all(r.as_bytes()).await.unwrap();
+                s.shutdown().await.ok();
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn http(status: &str, extra: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn retries_rate_limits_then_answers() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
+        let url = serve(vec![
+            http("429 Too Many Requests", "retry-after: 0\r\n", "{}"),
+            http("503 Service Unavailable", "retry-after: 0\r\n", "{}"),
+            http("200 OK", "", ok),
+        ])
+        .await;
+        let llm = OpenAiLlm::new(&url, "m").unwrap();
+        let r = llm.chat(&[Message::new("user", "hi")], &[], &mut |_| {}).await.unwrap();
+        assert_eq!(r.message.text(), "hi");
+
+        let url = serve(vec![http("429 Too Many Requests", "retry-after: 0\r\n", "slow down")]).await;
+        let mut llm = OpenAiLlm::new(&url, "m").unwrap();
+        llm.retries = 0;
+        let e = llm.chat(&[], &[], &mut |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("429") && e.contains("slow down"), "{e}");
+
+        let url = serve(vec![http("400 Bad Request", "", "bad")]).await;
+        let e = OpenAiLlm::new(&url, "m").unwrap().chat(&[], &[], &mut |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("400"), "a client error is not retried: {e}");
+
+        let url = serve(vec![http("429 Too Many Requests", "retry-after: 3600\r\n", "quota")]).await;
+        let e = OpenAiLlm::new(&url, "m").unwrap().chat(&[], &[], &mut |_| {}).await.unwrap_err().to_string();
+        assert!(e.contains("quota"), "a wait past MAX_RETRY_WAIT fails at once: {e}");
     }
 
     #[test]
