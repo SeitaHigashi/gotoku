@@ -8,7 +8,7 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 |---|---|
 | `llm` | `/chat/completions` client: hand-written wire types, SSE streaming (text, `reasoning_content`, inline `<think>`, tool-call deltas, usage), image parts, `GET /models` |
 | `tool` | `Tool` trait (schema, handler, `needs_approval`), `Toolbox`, argument helpers |
-| `agent` | the loop: LLM ↔ tools until no tool call, `done`, or `max_steps` (15); approval hook; a one-time end guard; tool images go to the model in a `user` message |
+| `agent` | the loop: LLM ↔ tools until no tool call, `done`, or `max_steps` (15); approval hook; an end guard; tool images go to the model in a `user` message. With `nudge` set, plain text no longer ends the turn and the model talks through a `reply` tool (`reply_schema`), streamed via `Delta::ToolArgs` + `text::partial_json_str` |
 | `web` | `web_search` (Brave, only with a key) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
 | `memory` | SQLite memories in named scopes (500 chars each, 200 per scope) and the four memory tools |
 | `testing` | `ScriptedLlm` for unit tests and dry runs without a model |

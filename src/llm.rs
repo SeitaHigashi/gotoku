@@ -120,6 +120,9 @@ pub struct Reply {
 pub enum Delta<'a> {
     Text(&'a str),
     Reasoning(&'a str),
+    /// A tool call's arguments so far (the whole JSON text received yet, not just the new piece), so a
+    /// caller can show a `reply` tool's text as it streams (see [`crate::text::partial_json_str`]).
+    ToolArgs { index: usize, name: &'a str, args: &'a str },
 }
 
 #[async_trait]
@@ -336,8 +339,9 @@ impl Stream {
             if let Some(n) = tc["function"]["name"].as_str() {
                 c.function.name.push_str(n);
             }
-            if let Some(a) = tc["function"]["arguments"].as_str() {
+            if let Some(a) = tc["function"]["arguments"].as_str().filter(|a| !a.is_empty()) {
                 c.function.arguments.push_str(a);
+                on_delta(Delta::ToolArgs { index: i, name: &c.function.name, args: &c.function.arguments });
             }
         }
         Ok(false)
@@ -469,6 +473,7 @@ mod tests {
         let mut cb = |d: Delta<'_>| {
             seen.push(match d {
                 Delta::Text(t) => format!("T:{t}"),
+                Delta::ToolArgs { index, name, args } => format!("A{index}:{name}:{args}"),
                 Delta::Reasoning(r) => format!("R:{r}"),
             })
         };
@@ -552,7 +557,7 @@ mod tests {
             r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
             "data: [DONE]",
         ]);
-        assert_eq!(seen, ["R:look ", "T:Hel", "T:lo"]);
+        assert_eq!(seen, ["R:look ", "T:Hel", "T:lo", r#"A0:look_screen:{"what":"#, r#"A0:look_screen:{"what":"window"}"#, "A1:done:{}"]);
         assert_eq!(r.message.text(), "Hello");
         assert_eq!(r.message.reasoning.as_deref(), Some("look"));
         let calls = r.message.tool_calls.unwrap();

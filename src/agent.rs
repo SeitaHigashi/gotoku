@@ -11,11 +11,15 @@ pub struct LoopConfig {
     pub max_steps: usize,
     /// Offer a `done` tool that ends the turn.
     pub done_tool: bool,
+    /// What a reply without tool calls does. `None`: it ends the turn ([`EndReason::NoToolCall`]).
+    /// `Some(note)`: the note goes back as a user message and the loop goes on, so only `done` (or
+    /// `max_steps`) ends the turn; use it when the model answers through a tool such as `reply`.
+    pub nudge: Option<String>,
 }
 
 impl Default for LoopConfig {
     fn default() -> Self {
-        Self { max_steps: 15, done_tool: true }
+        Self { max_steps: 15, done_tool: true, nudge: None }
     }
 }
 
@@ -63,6 +67,20 @@ impl Hooks for NoHooks {}
 
 pub const DECLINED: &str = "the user declined this action: do not retry it; say what you would have done instead";
 
+/// A `nudge` for loops that answer through [`reply_schema`].
+pub const NUDGE: &str = "(system) Plain text is not a turn's end: answer the user with reply, keep working with the other tools, and call done when finished.";
+
+/// A `reply` tool: the model's words to the user. The caller adds it to its [`Toolbox`] (it decides how
+/// the text is shown) and usually sets [`LoopConfig::nudge`], so the loop keeps going after a reply.
+pub fn reply_schema() -> Value {
+    function(
+        "reply",
+        "Say something to the user (markdown). Call it as often as needed: progress, questions, the answer. It does not end the turn: call done for that.",
+        json!({"text": {"type": "string", "description": "what to say"}}),
+        &["text"],
+    )
+}
+
 pub fn done_schema() -> Value {
     function("done", "End the turn. Call it once the user's request is handled and you have written your reply.", json!({}), &[])
 }
@@ -96,6 +114,10 @@ pub async fn run<C: Send, H: Hooks>(
         let calls = reply.message.tool_calls.clone().unwrap_or_default();
         msgs.push(reply.message);
         if calls.is_empty() {
+            if let Some(note) = &cfg.nudge {
+                msgs.push(Message::new("user", note.clone()));
+                continue;
+            }
             if let Some(why) = hooks.refuse_end() {
                 msgs.push(Message::new("user", why));
                 continue;
@@ -257,7 +279,7 @@ mod tests {
         let llm = ScriptedLlm::new(vec![reply(vec![call("risky", json!({}))]), reply(vec![call("risky", json!({}))]), text("ok")]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
         let mut h = Rec::default();
-        run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { max_steps: 1, done_tool: false }).await.unwrap();
+        run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { max_steps: 1, done_tool: false, nudge: None }).await.unwrap();
         assert!(ctx.is_empty(), "declined tool must not run");
         assert!(msgs[1].text().contains("declined"));
 
@@ -280,9 +302,21 @@ mod tests {
             }]),
         ]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_steps: 2, done_tool: true }).await.unwrap();
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { max_steps: 2, done_tool: true, nudge: None }).await.unwrap();
         assert_eq!(o.end, EndReason::MaxSteps);
         assert!(msgs[1].text().contains("unknown tool: nope"));
         assert!(msgs[3].text().contains("invalid arguments JSON"));
+    }
+
+    #[tokio::test]
+    async fn nudge_keeps_a_text_only_reply_going_until_done() {
+        let llm = ScriptedLlm::new(vec![text("thinking out loud"), reply(vec![call("add", json!({"note": "a"}))]), reply(vec![call("done", json!({}))])]);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        let cfg = LoopConfig { nudge: Some(NUDGE.into()), ..Default::default() };
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &cfg).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(o.steps, 3);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].text(), NUDGE);
     }
 }
