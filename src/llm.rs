@@ -210,6 +210,31 @@ impl OpenAiLlm {
         b
     }
 
+    /// The context window the server runs this model with, in tokens, if it says. Tries, in order:
+    /// llama-swap's `GET /upstream/<model>/props` and llama.cpp's `GET /props` (`n_ctx`, the size it was
+    /// started with: per slot when it serves several), then this model's entry in `GET /models`
+    /// (`context_length`, `max_model_len`, `context_window`, `meta.n_ctx`, and last the training size
+    /// `meta.n_ctx_train`). Asking llama-swap may load the model, as the next chat would.
+    pub async fn context_window(&self) -> Option<usize> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        for url in [format!("{root}/upstream/{}/props", self.model), format!("{root}/props")] {
+            if let Some(n) = self.get_json(&url).await.as_ref().and_then(props_n_ctx) {
+                return Some(n);
+            }
+        }
+        let v = self.get_json(&format!("{}/models", self.base_url)).await?;
+        let m = v["data"].as_array()?.iter().find(|m| m["id"] == self.model.as_str())?;
+        models_n_ctx(m)
+    }
+
+    async fn get_json(&self, url: &str) -> Option<Value> {
+        let mut req = self.client.get(url).timeout(std::time::Duration::from_secs(120));
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        req.send().await.ok()?.error_for_status().ok()?.json().await.ok()
+    }
+
     /// `GET /models`: the ids the server offers.
     pub async fn models(&self) -> Result<Vec<String>> {
         let mut req = self.client.get(format!("{}/models", self.base_url));
@@ -509,6 +534,18 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// `n_ctx` from a llama.cpp `/props` reply.
+fn props_n_ctx(v: &Value) -> Option<usize> {
+    let n = v["default_generation_settings"]["n_ctx"].as_u64().or_else(|| v["n_ctx"].as_u64())?;
+    (n > 0).then_some(n as usize)
+}
+
+/// The context size in one `GET /models` entry (llama.cpp, vLLM, OpenRouter and similar spell it differently).
+fn models_n_ctx(m: &Value) -> Option<usize> {
+    let keys: [&[&str]; 5] = [&["context_length"], &["max_model_len"], &["context_window"], &["meta", "n_ctx"], &["meta", "n_ctx_train"]];
+    keys.iter().find_map(|path| path.iter().fold(m, |v, k| &v[*k]).as_u64().filter(|n| *n > 0).map(|n| n as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,5 +753,16 @@ mod tests {
     fn stream_error_chunk_fails() {
         let mut s = Stream::default();
         assert!(s.line(r#"data: {"error":{"message":"boom"}}"#, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn context_sizes_from_props_and_models() {
+        assert_eq!(props_n_ctx(&json!({"default_generation_settings": {"n_ctx": 8192}})), Some(8192));
+        assert_eq!(props_n_ctx(&json!({"n_ctx": 4096})), Some(4096));
+        assert_eq!(props_n_ctx(&json!({"error": "x"})), None);
+        assert_eq!(models_n_ctx(&json!({"id": "a", "max_model_len": 32768})), Some(32768));
+        assert_eq!(models_n_ctx(&json!({"id": "a", "meta": {"n_ctx_train": 131072, "n_ctx": 8192}})), Some(8192));
+        assert_eq!(models_n_ctx(&json!({"id": "a", "meta": {"n_ctx_train": 131072}})), Some(131072));
+        assert_eq!(models_n_ctx(&json!({"id": "a"})), None);
     }
 }
