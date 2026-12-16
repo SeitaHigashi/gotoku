@@ -41,7 +41,8 @@ pub struct LoopConfig {
     /// Tool results kept whole when masking.
     pub keep_recent: usize,
     /// Short `(system)` notes that steer a small model: two rounds before `max_steps`, after an empty
-    /// reply (once per turn), and when tool arguments were cut off by the output length limit.
+    /// reply (once per turn), when `done` comes before any answer to the user (refused once per turn),
+    /// and when tool arguments were cut off by the output length limit.
     pub coach: bool,
 }
 
@@ -121,6 +122,10 @@ pub const NUDGE: &str = "(system) Plain text is not a turn's end: answer the use
 /// Sent once per turn after a reply with neither text nor a tool call.
 pub const EMPTY_REPLY: &str = "(system) Your last reply was empty. Answer the user, or call a tool.";
 
+/// Sent once per turn when `done` comes before any answer to the user.
+pub const SILENT_DONE: &str =
+    "not done yet: you have not answered the user this turn. Write your answer first (as text, or with reply if you have it), then call done.";
+
 /// A `reply` tool: the model's words to the user. The caller adds it to its [`Toolbox`] (it decides how
 /// the text is shown) and usually sets [`LoopConfig::nudge`], so the loop keeps going after a reply.
 pub fn reply_schema() -> Value {
@@ -187,6 +192,9 @@ pub async fn run<C: Send, H: Hooks>(
     let mut last_call: Option<(String, Value)> = None;
     let mut streak = 0usize;
     let mut empty_noted = false;
+    // whether the model has said anything to the user this turn (text, or a `reply` call)
+    let mut answered = false;
+    let mut silent_done_noted = false;
     for step in 0..cfg.max_steps {
         if let Some(budget) = cfg.context_budget {
             let est = match counted {
@@ -241,7 +249,9 @@ pub async fn run<C: Send, H: Hooks>(
             }
         }
         hooks.on_reply(&reply);
-        let empty = calls.is_empty() && reply.message.text().trim().is_empty();
+        let has_text = !reply.message.text().trim().is_empty();
+        answered |= has_text;
+        let empty = calls.is_empty() && !has_text;
         msgs.push(reply.message);
         if calls.is_empty() {
             if cfg.coach && empty && !empty_noted {
@@ -271,10 +281,15 @@ pub async fn run<C: Send, H: Hooks>(
                 last_call = Some(key);
                 streak = 1;
             }
+            if c.function.name == "reply" && args.as_ref().is_ok_and(|a| opt_str(a, "text").is_some()) {
+                answered = true;
+            }
             let (value, imgs) = if cfg.done_tool && c.function.name == "done" {
                 out.summary = args.as_ref().ok().and_then(|a| opt_str(a, "summary")).map(String::from);
                 hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
-                match hooks.refuse_end() {
+                let silent = cfg.coach && !answered && !silent_done_noted;
+                silent_done_noted |= silent;
+                match if silent { Some(SILENT_DONE.to_string()) } else { hooks.refuse_end() } {
                     Some(why) => (json!({"error": why}), Vec::new()),
                     None => {
                         ended = true;
@@ -455,7 +470,7 @@ mod tests {
         let llm = ScriptedLlm::new(vec![reply(vec![call("done", json!({}))]), reply(vec![call("done", json!({}))])]);
         let mut h = Rec { refuse_once: true, ..Default::default() };
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig::default()).await.unwrap();
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { coach: false, ..Default::default() }).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
         assert_eq!(h.log[0], r#"done -> {"error":"say something first"} (0 img)"#);
         assert_eq!(o.calls.len(), 2);
@@ -536,7 +551,7 @@ mod tests {
             text("<tool_call>{\"name\": \"done\", \"arguments\": {\"summary\": \"added two\"}}</tool_call>"),
         ]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { coach: false, ..Default::default() }).await.unwrap();
         assert_eq!(ctx, ["a", "b"]);
         assert_eq!(o.repairs, 3);
         assert_eq!(o.end, EndReason::Done);
@@ -585,6 +600,41 @@ mod tests {
         assert_eq!(note.text(), "(system) 2 rounds left in this turn: stop exploring; give your answer and call done.");
         let seen = llm.seen.lock().unwrap();
         assert!(seen[2].0.last().unwrap().text().contains("2 rounds left"), "the note comes right before round 3");
+    }
+
+    #[tokio::test]
+    async fn done_before_any_answer_is_refused_once() {
+        let llm = ScriptedLlm::new(vec![
+            reply(vec![call("add", json!({"note": "a"}))]),
+            reply(vec![call("done", json!({"summary": "x"}))]),
+            reply(vec![call("reply", json!({"text": "saved"})), call("done", json!({"summary": "x"}))]),
+        ]);
+        let mut t = tools();
+        struct Reply;
+        #[async_trait]
+        impl Tool<Vec<String>> for Reply {
+            fn schema(&self) -> Value {
+                reply_schema()
+            }
+            async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
+                Ok(json!({"ok": true}).into())
+            }
+        }
+        t.add(Reply);
+        let (mut msgs, mut ctx) = (vec![], Vec::new());
+        let o = run(&llm, &mut msgs, &t, &mut ctx, &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert_eq!(o.end, EndReason::Done);
+        assert_eq!(o.steps, 3);
+        assert!(msgs[3].text().contains("you have not answered the user"), "{}", msgs[3].text());
+
+        // refused once only: a model that still will not answer can end
+        let llm = ScriptedLlm::new(vec![reply(vec![call("done", json!({}))]), reply(vec![call("done", json!({}))])]);
+        let o = run(&llm, &mut vec![], &tools(), &mut Vec::new(), &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert_eq!((o.end, o.steps), (EndReason::Done, 2));
+        // text before done counts as an answer
+        let llm = ScriptedLlm::new(vec![Message { tool_calls: Some(vec![call("done", json!({}))]), ..text("hi") }]);
+        let o = run(&llm, &mut vec![], &tools(), &mut Vec::new(), &mut NoHooks, &LoopConfig::default()).await.unwrap();
+        assert_eq!(o.steps, 1);
     }
 
     #[test]
