@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// A chat message. `content` is plain text or, for images, a list of parts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -173,6 +173,28 @@ fn retry_wait(headers: Option<&reqwest::header::HeaderMap>, attempt: u32) -> std
     }
 }
 
+/// A `/chat/completions` request body (see [`OpenAiLlm::body`]).
+#[derive(Serialize)]
+pub struct Body<'a> {
+    pub model: &'a str,
+    pub messages: &'a [Message],
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    pub tools: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
 impl OpenAiLlm {
     pub fn new(base_url: &str, model: &str) -> Result<Self> {
         let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).timeout(std::time::Duration::from_secs(600)).build()?;
@@ -192,22 +214,18 @@ impl OpenAiLlm {
         &self.base_url
     }
 
-    pub fn body(&self, messages: &[Message], tools: &[Value]) -> Value {
-        let mut b = json!({"model": self.model, "messages": messages});
-        if !tools.is_empty() {
-            b["tools"] = tools.into();
+    /// The request body. It borrows the messages (images included) and is serialized straight into
+    /// the request, so a round never copies the conversation.
+    pub fn body<'a>(&'a self, messages: &'a [Message], tools: &'a [Value]) -> Body<'a> {
+        Body {
+            model: &self.model,
+            messages,
+            tools,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            tool_choice: self.tool_choice.as_deref(),
+            stream: self.stream.then_some(true),
+            stream_options: self.stream.then_some(StreamOptions { include_usage: true }),
         }
-        if let Some(e) = &self.reasoning_effort {
-            b["reasoning_effort"] = e.as_str().into();
-        }
-        if let Some(tc) = &self.tool_choice {
-            b["tool_choice"] = tc.as_str().into();
-        }
-        if self.stream {
-            b["stream"] = true.into();
-            b["stream_options"] = json!({"include_usage": true});
-        }
-        b
     }
 
     /// The context window the server runs this model with, in tokens, if it says. Tries, in order:
@@ -549,6 +567,7 @@ fn models_n_ctx(m: &Value) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn feed(lines: &[&str]) -> (Reply, Vec<String>) {
         let mut seen = Vec::new();
@@ -572,14 +591,14 @@ mod tests {
     fn body_options() {
         let mut llm = OpenAiLlm::new("http://x/v1/", "m").unwrap();
         assert_eq!(llm.base_url(), "http://x/v1");
-        let b = llm.body(&[Message::new("user", "hi")], &[]);
+        let b = serde_json::to_value(llm.body(&[Message::new("user", "hi")], &[])).unwrap();
         assert!(b.get("tool_choice").is_none() && b.get("reasoning_effort").is_none() && b.get("tools").is_none());
         assert_eq!(b["stream"], true);
         assert_eq!(b["stream_options"]["include_usage"], true);
         llm.tool_choice = Some("required".into());
         llm.reasoning_effort = Some("low".into());
         llm.stream = false;
-        let b = llm.body(&[], &[json!({"type": "function"})]);
+        let b = serde_json::to_value(llm.body(&[], &[json!({"type": "function"})])).unwrap();
         assert_eq!(b["tool_choice"], "required");
         assert_eq!(b["reasoning_effort"], "low");
         assert!(b.get("stream").is_none());
