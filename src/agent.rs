@@ -223,6 +223,9 @@ pub async fn run<C: Send, H: Hooks>(
             out.usage.prompt_tokens += u.prompt_tokens;
             out.usage.completion_tokens += u.completion_tokens;
             out.usage.total_tokens += u.total_tokens;
+            if u.cached_tokens() > 0 {
+                out.usage.prompt_tokens_details.get_or_insert_with(Default::default).cached_tokens += u.cached_tokens();
+            }
             counted = Some((msgs.len() + 1, (u.prompt_tokens + u.completion_tokens) as usize));
         }
         if cfg.repair {

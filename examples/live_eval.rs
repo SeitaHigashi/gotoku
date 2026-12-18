@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
     let url = std::env::var("GOTOKU_URL").unwrap_or_else(|_| "http://localhost:8080/v1".into());
     let mut llm = OpenAiLlm::new(&url, "")?;
     llm.api_key = std::env::var("GOTOKU_KEY").ok();
+    llm.cache_prompt = Some(true);
     llm.model = match std::env::var("GOTOKU_MODEL") {
         Ok(m) => m,
         Err(_) => llm.models().await?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no models at {url}"))?,

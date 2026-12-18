@@ -105,6 +105,22 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// OpenAI-style `prompt_tokens_details`; how much of the prompt the server read from its cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptDetails>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptDetails {
+    #[serde(default)]
+    pub cached_tokens: u64,
+}
+
+impl Usage {
+    /// Prompt tokens the server served from its prompt cache, when it reports them.
+    pub fn cached_tokens(&self) -> u64 {
+        self.prompt_tokens_details.as_ref().map_or(0, |d| d.cached_tokens)
+    }
 }
 
 /// One round's result.
@@ -154,6 +170,12 @@ pub struct OpenAiLlm {
     /// wait. Waits follow `Retry-After` when given (up to [`MAX_RETRY_WAIT`]), else 1, 2, 4… seconds.
     /// Default 3; 0 turns retries off. A stream cut midway is never retried.
     pub retries: u32,
+    /// Sent as `cache_prompt` when set. llama.cpp (and llama-swap in front of it) reuses the KV cache of
+    /// the longest common prompt prefix when it is true, which is already its default; set it
+    /// explicitly so an older or reconfigured server does not recompute the whole prompt every step.
+    /// Left unset (not sent) by default because OpenAI-hosted APIs reject unknown fields; they cache
+    /// prefixes on their own.
+    pub cache_prompt: Option<bool>,
 }
 
 /// The longest wait a retry takes; a `Retry-After` beyond it fails at once.
@@ -187,6 +209,8 @@ pub struct Body<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_prompt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
 }
 
@@ -207,6 +231,7 @@ impl OpenAiLlm {
             api_key: None,
             stream: true,
             retries: 3,
+            cache_prompt: None,
         })
     }
 
@@ -224,6 +249,7 @@ impl OpenAiLlm {
             reasoning_effort: self.reasoning_effort.as_deref(),
             tool_choice: self.tool_choice.as_deref(),
             stream: self.stream.then_some(true),
+            cache_prompt: self.cache_prompt,
             stream_options: self.stream.then_some(StreamOptions { include_usage: true }),
         }
     }
@@ -598,6 +624,9 @@ mod tests {
         llm.tool_choice = Some("required".into());
         llm.reasoning_effort = Some("low".into());
         llm.stream = false;
+        assert!(serde_json::to_value(llm.body(&[], &[])).unwrap().get("cache_prompt").is_none());
+        llm.cache_prompt = Some(true);
+        assert_eq!(serde_json::to_value(llm.body(&[], &[])).unwrap()["cache_prompt"], true);
         let b = serde_json::to_value(llm.body(&[], &[json!({"type": "function"})])).unwrap();
         assert_eq!(b["tool_choice"], "required");
         assert_eq!(b["reasoning_effort"], "low");
