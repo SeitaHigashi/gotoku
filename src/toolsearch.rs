@@ -115,6 +115,10 @@ pub fn search(defs: &[Value], query: &str, limit: usize) -> Vec<usize> {
 
 /// Which definitions to show for `query` within `budget` tokens: all of them when they fit,
 /// otherwise the `always` tools plus the best `limit` matches. Indices keep the order of `defs`.
+///
+/// The tool list is the start of the prompt, so a different pick evicts the server's prompt cache.
+/// Call this once per turn (e.g. with the user's message) and keep the result for the turn's steps,
+/// not again every step.
 pub fn pick(defs: &[Value], query: &str, limit: usize, budget: usize) -> Vec<usize> {
     if defs.iter().map(tokens_of).sum::<usize>() <= budget {
         return (0..defs.len()).collect();

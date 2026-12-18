@@ -6,7 +6,9 @@
 //! for Coding Agents", arXiv 2609.20804), and needs no extra model call, which matters most when the
 //! model is slow or rate limited. Masking runs only once a budget is crossed and then cuts down to the
 //! most recent results in one go, so the prompt prefix (and the server's KV cache) stays stable between
-//! those points instead of shifting on every step.
+//! those points instead of shifting on every step. Everything that reaches the prompt is kept byte-stable
+//! for the same reason: clipping and the elision note are deterministic, already-masked results are
+//! never rewritten again, and messages are only appended.
 
 use std::collections::HashMap;
 
@@ -130,5 +132,28 @@ mod tests {
         assert_eq!(mask_observations(&mut msgs, 0), 2);
         let mut user_img = vec![Message::with_parts("user", vec![Part::Text { text: "what is this".into() }, Part::image("image/png", b"x")])];
         assert_eq!(mask_observations(&mut user_img, 0), 0, "the user's own images stay");
+    }
+
+    #[test]
+    fn masking_in_batches_never_rewrites_earlier_messages() {
+        let mut msgs = vec![Message::new("user", "go")];
+        for i in 0..6 {
+            let mut c = call("look", json!({"i": i}));
+            c.id = format!("c{i}");
+            msgs.push(reply(vec![c]));
+            msgs.push(Message::tool_result(&format!("c{i}"), "x".repeat(100)));
+        }
+        mask_observations(&mut msgs, 4);
+        let first = msgs.clone();
+        // more steps arrive, then the next batch: what was masked stays byte-identical
+        for i in 6..9 {
+            let mut c = call("look", json!({"i": i}));
+            c.id = format!("c{i}");
+            msgs.push(reply(vec![c]));
+            msgs.push(Message::tool_result(&format!("c{i}"), "y".repeat(100)));
+        }
+        mask_observations(&mut msgs, 4);
+        let kept = first.iter().zip(&msgs).take_while(|(a, b)| a == b).count();
+        assert!(kept >= 5, "the prefix up to the first newly masked result is unchanged: {kept}");
     }
 }
