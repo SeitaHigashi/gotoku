@@ -302,13 +302,7 @@ fn grep(ws: &Workspace, args: &Value) -> Result<Value> {
 async fn bash(ws: &Workspace, args: &Value) -> Result<Value> {
     let cmd = req_str(args, "command")?;
     let secs = opt_id(args, "timeout_secs")?.unwrap_or(60).min(600);
-    let child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(&ws.root)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let child = tokio::process::Command::new("sh").arg("-c").arg(cmd).current_dir(&ws.root).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(secs), child).await {
         Err(_) => bail!("timed out after {secs}s and was killed; run something shorter or in the background with output to a file"),
         Ok(r) => {
