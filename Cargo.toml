@@ -7,8 +7,9 @@ license = "MIT"
 repository = "https://github.com/SeitaHigashi/gotoku"
 
 [features]
-default = ["web", "memory"]
+default = ["web", "memory", "code"]
 web = []
+code = ["tokio/process"]
 memory = ["dep:rusqlite"]
 
 [dependencies]

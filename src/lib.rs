@@ -11,14 +11,20 @@
 //! - [`web`]: `web_search` (Brave) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
 //! - [`toolsearch`]: keyword search over tool definitions, to show a small model only the tools it needs
+//! - [`code`]: coding tools rooted in a directory (read, write, edit, list, grep, bash)
+//! - [`subagent`]: `spawn_agent`, a tool that hands a task to a coding sub-agent and returns its report
 //! - [`testing`]: a scripted LLM for unit tests without a model
 
 pub mod agent;
+#[cfg(feature = "code")]
+pub mod code;
 pub mod context;
 pub mod llm;
 #[cfg(feature = "memory")]
 pub mod memory;
 pub mod repair;
+#[cfg(feature = "code")]
+pub mod subagent;
 pub mod testing;
 pub mod text;
 pub mod tool;

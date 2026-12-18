@@ -13,6 +13,8 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 | `context` | `clip` for long tool results (head + tail) and `mask_observations` to replace old tool output and tool images with short notes |
 | `web` | `web_search` (Brave, only with a key) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
 | `memory` | SQLite memories in named scopes (500 chars each, 200 per scope) and the four memory tools |
+| `code` | coding tools rooted in one directory (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `bash`); paths cannot leave the root, `bash` is not sandboxed |
+| `subagent` | `SpawnAgent`: the `spawn_agent` tool runs a coding sub-agent (own prompt, own loop, own context) on a task and returns only its report; asks the parent's `approve` hook first |
 | `testing` | `ScriptedLlm` for unit tests and dry runs without a model |
 
 Built for small models (local LLMs on an ~8 GB GPU, free cloud tiers): every guard in `LoopConfig` is on
@@ -31,7 +33,7 @@ Rules carried over from kiki: guard in code, not in the prompt; tool errors go b
 gotoku = { git = "https://github.com/SeitaHigashi/gotoku" }
 ```
 
-Features: `web`, `memory` (both on by default; `memory` pulls in bundled SQLite).
+Features: `web`, `memory`, `code` (all on by default; `memory` pulls in bundled SQLite).
 
 Not here yet: kiki's bubblewrap sandbox and egress proxy, and the dry-run fixture runner. They move over
 when an app other than kiki needs them.
