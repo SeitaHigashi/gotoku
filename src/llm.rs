@@ -281,12 +281,17 @@ impl OpenAiLlm {
 
     /// `GET /models`: the ids the server offers.
     pub async fn models(&self) -> Result<Vec<String>> {
+        Ok(self.models_info().await?.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    }
+
+    /// The server's `/models` entries as they come (OpenRouter adds `reasoning`, `context_length`, ...).
+    pub async fn models_info(&self) -> Result<Vec<Value>> {
         let mut req = self.client.get(format!("{}/models", self.base_url));
         if let Some(k) = &self.api_key {
             req = req.bearer_auth(k);
         }
         let v: Value = req.send().await?.error_for_status()?.json().await?;
-        Ok(v["data"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        Ok(v["data"].as_array().cloned().unwrap_or_default())
     }
 }
 
