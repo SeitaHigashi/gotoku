@@ -55,21 +55,36 @@ pub fn approx_tokens(msgs: &[Message]) -> usize {
 
 const ELIDED: &str = "[elided]";
 
+/// How the loop starts the user message that carries late results (see [`crate::agent::Hooks::late`]).
+pub const LATE_RESULTS: &str = "[late results]";
+
+fn is_late(m: &Message) -> bool {
+    m.role == "user" && matches!(&m.content, Some(Content::Text(t)) if t.starts_with(LATE_RESULTS))
+}
+
 /// How the loop labels the message that carries a tool's images.
 pub(crate) const TOOL_IMAGES: &str = "[images returned by ";
 
-/// Replaces the output of all but the last `keep_recent` tool results, and the images tools returned
+/// Replaces the output of all but the last `keep_recent` tool results (late ones count too), and the images tools returned
 /// before the first kept result, with a short note that names the tool. The calls themselves stay, so
 /// the model still sees what it did. Returns how many messages changed.
 pub fn mask_observations(msgs: &mut [Message], keep_recent: usize) -> usize {
     let names: HashMap<String, String> = msgs.iter().flat_map(|m| m.tool_calls.iter().flatten()).map(|c| (c.id.clone(), c.function.name.clone())).collect();
-    let tool_idx: Vec<usize> = msgs.iter().enumerate().filter(|(_, m)| m.role == "tool").map(|(i, _)| i).collect();
+    let tool_idx: Vec<usize> = msgs.iter().enumerate().filter(|(_, m)| m.role == "tool" || is_late(m)).map(|(i, _)| i).collect();
     let cut = tool_idx.len().saturating_sub(keep_recent);
     // images that tools returned before the first kept result go too (the user's own images stay)
     let image_limit = tool_idx.get(cut).copied().unwrap_or(msgs.len());
     let mut changed = 0;
     for &i in &tool_idx[..cut] {
         let m = &mut msgs[i];
+        if is_late(m) {
+            let t = m.text();
+            if !t[LATE_RESULTS.len()..].trim_start().starts_with(ELIDED) {
+                m.content = Some(Content::Text(format!("{LATE_RESULTS} {ELIDED} older results ({} chars) were removed to save context", t.chars().count())));
+                changed += 1;
+            }
+            continue;
+        }
         if m.text().starts_with(ELIDED) {
             continue;
         }
@@ -132,6 +147,18 @@ mod tests {
         assert_eq!(mask_observations(&mut msgs, 0), 2);
         let mut user_img = vec![Message::with_parts("user", vec![Part::Text { text: "what is this".into() }, Part::image("image/png", b"x")])];
         assert_eq!(mask_observations(&mut user_img, 0), 0, "the user's own images stay");
+    }
+
+    #[test]
+    fn late_results_are_masked_like_tool_results() {
+        let mut msgs = vec![Message::new("user", "go"), Message::new("user", format!("{LATE_RESULTS}\n{}", "x".repeat(90)))];
+        for i in 0..2 {
+            msgs.push(Message::tool_result(&format!("c{i}"), "r".into()));
+        }
+        assert_eq!(mask_observations(&mut msgs, 2), 1);
+        assert!(msgs[1].text().starts_with("[late results] [elided]") && !msgs[1].text().contains("xxx"));
+        assert_eq!(mask_observations(&mut msgs, 2), 0, "masking again changes nothing");
+        assert_eq!(msgs[0].text(), "go");
     }
 
     #[test]

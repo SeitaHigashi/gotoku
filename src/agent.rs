@@ -13,7 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::context::{approx_tokens, clip, mask_observations};
+use crate::context::{approx_tokens, clip, mask_observations, LATE_RESULTS};
 use crate::llm::{Content, Delta, Llm, Message, Part, Reply, ToolCall, Usage};
 use crate::repair::{calls_from_text, match_name, repair_args};
 use crate::tool::{check_args, function, opt_str, parse_args, Output, Toolbox};
@@ -108,6 +108,17 @@ pub trait Hooks: Send {
     fn refuse_end(&mut self) -> Option<String> {
         None
     }
+    /// Results of work that outlived its tool call (the call answered "still running"), asked before
+    /// each round. They go to the model as one user message starting with
+    /// [`crate::context::LATE_RESULTS`], masked with the tool results.
+    async fn late(&mut self) -> Option<String> {
+        None
+    }
+    /// Asked when the turn is about to end: wait for the work still open and return its results. `Some`
+    /// keeps the turn going, so the model can tell the user about them.
+    async fn late_at_end(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// A [`Hooks`] that watches nothing and approves nothing.
@@ -160,7 +171,7 @@ fn steps_left_note(cfg: &LoopConfig, left: usize) -> String {
 
 /// Adds a `(system)` note as a user message, or to the end of the last message when that is already a
 /// plain user message: chat templates with strict role alternation reject two user turns in a row.
-fn push_note(msgs: &mut Vec<Message>, note: String) {
+pub fn push_note(msgs: &mut Vec<Message>, note: String) {
     if let Some(Message { role, content: Some(Content::Text(t)), .. }) = msgs.last_mut() {
         if role == "user" {
             t.push_str("\n\n");
@@ -170,6 +181,21 @@ fn push_note(msgs: &mut Vec<Message>, note: String) {
     }
     msgs.push(Message::new("user", note));
 }
+
+/// Adds late results as their own user message, or before the loop's own note when that is the last one.
+fn push_late(msgs: &mut Vec<Message>, late: &str) {
+    let text = format!("{LATE_RESULTS}\n{late}");
+    if let Some(Message { role, content: Some(Content::Text(t)), .. }) = msgs.last_mut() {
+        if role == "user" && t.starts_with("(system)") {
+            *t = format!("{text}\n\n{t}");
+            return;
+        }
+    }
+    msgs.push(Message::new("user", text));
+}
+
+/// Sent to `done` when work that was still open has just finished.
+pub const LATE_DONE: &str = "not done yet: the results you were waiting for are in, below. Tell the user how they went, then call done.";
 
 /// Runs one turn on `msgs` (system prompt and conversation so far), appending every reply and tool result.
 pub async fn run<C: Send, H: Hooks>(
@@ -196,6 +222,11 @@ pub async fn run<C: Send, H: Hooks>(
     let mut answered = false;
     let mut silent_done_noted = false;
     for step in 0..cfg.max_steps {
+        if let Some(late) = hooks.late().await {
+            push_late(msgs, &late);
+            // something new came in: the same call (such as a wait) makes sense again
+            (last_call, streak) = (None, 0);
+        }
         if let Some(budget) = cfg.context_budget {
             let est = match counted {
                 Some((n, t)) if n <= msgs.len() => t + approx_tokens(&msgs[n..]),
@@ -270,10 +301,15 @@ pub async fn run<C: Send, H: Hooks>(
                 msgs.push(Message::new("user", why));
                 continue;
             }
+            if let Some(late) = hooks.late_at_end().await {
+                push_late(msgs, &late);
+                continue;
+            }
             out.end = EndReason::NoToolCall;
             return Ok(out);
         }
         let mut ended = false;
+        let mut late: Option<String> = None;
         let mut images: Vec<(String, Vec<Part>)> = Vec::new();
         for (c, args) in calls.iter().zip(parsed) {
             out.calls.push((c.function.name.clone(), c.function.arguments.clone()));
@@ -292,7 +328,12 @@ pub async fn run<C: Send, H: Hooks>(
                 hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
                 let silent = cfg.coach && !answered && !silent_done_noted;
                 silent_done_noted |= silent;
-                match if silent { Some(SILENT_DONE.to_string()) } else { hooks.refuse_end() } {
+                let mut refused = if silent { Some(SILENT_DONE.to_string()) } else { hooks.refuse_end() };
+                if refused.is_none() {
+                    late = hooks.late_at_end().await;
+                    refused = late.is_some().then(|| LATE_DONE.to_string());
+                }
+                match refused {
                     Some(why) => (json!({"error": why}), Vec::new()),
                     None => {
                         ended = true;
@@ -326,6 +367,10 @@ pub async fn run<C: Send, H: Hooks>(
                 parts.extend(imgs);
             }
             msgs.push(Message::with_parts("user", parts));
+        }
+        if let Some(late) = late {
+            push_late(msgs, &late);
+            (last_call, streak) = (None, 0);
         }
         if ended {
             out.end = EndReason::Done;
@@ -675,5 +720,43 @@ mod tests {
         assert!(results[3].contains("chars cut") && results[3].chars().count() < 1100, "{}", results[3]);
         let seen = llm.seen.lock().unwrap();
         assert!(seen.iter().all(|(m, _)| approx_tokens(m) < 1200), "every request stays near the budget");
+    }
+
+    /// Hands out scripted late results: one list for before the rounds, one for the turn's end.
+    struct Late {
+        rounds: Vec<Option<&'static str>>,
+        end: Vec<&'static str>,
+    }
+    #[async_trait]
+    impl Hooks for Late {
+        async fn late(&mut self) -> Option<String> {
+            (!self.rounds.is_empty()).then(|| self.rounds.remove(0)).flatten().map(String::from)
+        }
+        async fn late_at_end(&mut self) -> Option<String> {
+            (!self.end.is_empty()).then(|| self.end.remove(0).to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn late_results_come_before_the_next_round_and_hold_the_end() {
+        let note = |n: &str| reply(vec![call("add", json!({"note": n}))]);
+        let done = || reply(vec![call("done", json!({"summary": "x"}))]);
+        let llm = ScriptedLlm::new(vec![text("ok"), note("a"), note("a"), note("a"), done(), done()]);
+        let mut tools = Toolbox::new();
+        tools.add(Add);
+        let mut msgs = vec![Message::new("user", "go")];
+        let mut hooks = Late { rounds: vec![None, Some("one"), None, Some("two")], end: vec!["three"] };
+        let cfg = LoopConfig { nudge: Some(NUDGE.into()), coach: false, ..Default::default() };
+        let mut ctx = Vec::new();
+        let out = run(&llm, &mut msgs, &tools, &mut ctx, &mut hooks, &cfg).await.unwrap();
+        assert_eq!((out.end, out.steps, out.blocked), (EndReason::Done, 6, 0));
+        let seen = llm.seen.lock().unwrap();
+        // one user message with the nudge, not two in a row
+        assert_eq!(seen[1].0.last().unwrap().text(), format!("{LATE_RESULTS}\none\n\n{NUDGE}"));
+        assert_eq!(seen[3].0.last().unwrap().text(), format!("{LATE_RESULTS}\ntwo"));
+        let last = &seen[5].0;
+        assert!(last[last.len() - 2].text().contains("not done yet"));
+        assert_eq!(last.last().unwrap().text(), format!("{LATE_RESULTS}\nthree"));
+        assert_eq!(ctx.len(), 3);
     }
 }
