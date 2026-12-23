@@ -24,3 +24,13 @@ tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+# Needless clones; run `cargo clippy --all-targets`.
+[lints.clippy]
+redundant_clone = "warn"
+needless_pass_by_value = "warn"
+implicit_clone = "warn"
+assigning_clones = "warn"
+cloned_instead_of_copied = "warn"
+clone_on_ref_ptr = "warn" # write Arc::clone(&x)
+allow_attributes_without_reason = "warn"

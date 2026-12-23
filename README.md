@@ -33,6 +33,8 @@ gotoku = { git = "https://github.com/SeitaHigashi/gotoku" }
 
 Features: `web`, `memory` (both on by default; `memory` pulls in bundled SQLite).
 
+Develop: `cargo test && cargo clippy --all-targets`, keeping both clean (`[lints.clippy]` in `Cargo.toml`).
+
 Not here yet: kiki's bubblewrap sandbox and egress proxy, and the dry-run fixture runner. They move over
 when an app other than kiki needs them.
 

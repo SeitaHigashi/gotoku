@@ -82,14 +82,17 @@ impl<C: Send> Toolbox<C> {
 
 /// A function tool schema.
 pub fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
+    let mut schema = json!({
         "type": "function",
         "function": {
             "name": name,
             "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required},
+            "parameters": {"type": "object", "properties": null, "required": required},
         }
-    })
+    });
+    // moved in: json! would copy it
+    schema["function"]["parameters"]["properties"] = properties;
+    schema
 }
 
 /// Parses raw model arguments into a JSON object (empty means `{}`).

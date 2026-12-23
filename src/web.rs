@@ -119,7 +119,7 @@ impl Web {
 pub fn tools<C: Send>(web: Arc<Web>) -> Vec<Box<dyn Tool<C>>> {
     let mut v: Vec<Box<dyn Tool<C>>> = Vec::new();
     if web.brave_key.is_some() {
-        v.push(Box::new(Search(web.clone())));
+        v.push(Box::new(Search(Arc::clone(&web))));
     }
     v.push(Box::new(Fetch(web)));
     v
