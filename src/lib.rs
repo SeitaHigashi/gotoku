@@ -8,7 +8,7 @@
 //! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard, repeat block, notes)
 //! - [`repair`]: bounded repair of malformed tool calls from small models
 //! - [`context`]: clipping tool results and masking old observations to fit a token budget
-//! - [`web`]: `web_search` (Brave) and `web_fetch` restricted to public addresses
+//! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
 //! - [`toolsearch`]: keyword search over tool definitions, to show a small model only the tools it needs
 //! - [`testing`]: a scripted LLM for unit tests without a model

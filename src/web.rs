@@ -1,4 +1,4 @@
-//! `web_search` (Brave Search API) and `web_fetch` (public http(s) addresses only).
+//! `web_search` (through a [`SearchService`], Brave for now) and `web_fetch` (public http(s) addresses only).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,31 +8,98 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use reqwest::{redirect, Url};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::text::truncate;
 use crate::tool::{function, req_str, Output, Tool};
 
-const SEARCH_LIMITED: &str = "search is rate limited (HTTP 429): do not search again this turn; answer with what you have";
+const SEARCH_LIMITED: &str = "search is limited (HTTP 429): do not search again this turn; answer with what you have";
 const FETCH_TEXT_CHARS: usize = 4000;
 const FETCH_BODY_BYTES: usize = 1 << 20;
 const MAX_REDIRECTS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// One web search service. To add one: implement this and give it a line in [`search_service`]; the
+/// `web_search` tool, its limits and the result shape stay the same for all of them.
+pub trait SearchService: Send + Sync {
+    /// For error messages, e.g. "Brave".
+    fn name(&self) -> &'static str;
+    /// The request for a checked query (not empty) and count (1-10).
+    fn request(&self, client: &reqwest::Client, query: &str, count: u64) -> reqwest::RequestBuilder;
+    /// The hits of a successful answer, best first.
+    fn hits(&self, body: &Value) -> Vec<Hit>;
+    /// The service's own name for what went wrong, from the body of a failed answer.
+    fn error_code(&self, body: &Value) -> Option<String>;
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    pub description: String,
+}
+
+/// The service with this id, or None when the id is unknown.
+pub fn search_service(id: &str, key: String) -> Option<Box<dyn SearchService>> {
+    match id {
+        "brave" => Some(Box::new(Brave { key })),
+        _ => None,
+    }
+}
+
+/// Brave Search API, <https://api-dashboard.search.brave.com/documentation>.
+pub struct Brave {
+    pub key: String,
+}
+
+impl SearchService for Brave {
+    fn name(&self) -> &'static str {
+        "Brave"
+    }
+    fn request(&self, client: &reqwest::Client, query: &str, count: u64) -> reqwest::RequestBuilder {
+        let count = count.to_string();
+        let mut q = vec![("q", query), ("count", &count), ("text_decorations", "false")];
+        if has_japanese(query) {
+            q.extend([("country", "JP"), ("search_lang", "ja")]); // the defaults are US / en
+        }
+        client.get("https://api.search.brave.com/res/v1/web/search").query(&q).header("X-Subscription-Token", &self.key).header("Accept", "application/json")
+    }
+    fn hits(&self, body: &Value) -> Vec<Hit> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let results = body["web"]["results"].as_array().map(Vec::as_slice).unwrap_or_default();
+        results.iter().map(|r| Hit { title: text(&r["title"]), url: text(&r["url"]), description: text(&r["description"]) }).collect()
+    }
+    fn error_code(&self, body: &Value) -> Option<String> {
+        body["error"]["code"].as_str().map(str::to_string)
+    }
+}
+
+/// Kana or kanji (a query in kanji only counts as Japanese, not Chinese).
+fn has_japanese(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'))
+}
+
 pub struct Web {
+    /// For searches only; no redirects, so a key header never goes to another host.
     client: reqwest::Client,
-    pub brave_key: Option<String>,
+    search: Option<Box<dyn SearchService>>,
     user_agent: String,
     /// web_search hit a rate limit; later searches fail without a request until [`Web::reset`].
     search_limited: AtomicBool,
 }
 
 impl Web {
-    /// `user_agent` is sent by `web_fetch`, e.g. "kiki/0.1".
+    /// Searches with Brave when there is a key; see [`Web::with_search`].
     pub fn new(brave_key: Option<String>, user_agent: &str) -> Result<Self> {
+        Self::with_search(brave_key.and_then(|k| search_service("brave", k)), user_agent)
+    }
+
+    /// `search` None: no `web_search`. `user_agent` is sent by `web_fetch`, e.g. "kiki/0.1".
+    pub fn with_search(search: Option<Box<dyn SearchService>>, user_agent: &str) -> Result<Self> {
         Ok(Self {
-            client: reqwest::Client::builder().timeout(TIMEOUT).build()?,
-            brave_key,
+            client: reqwest::Client::builder().timeout(TIMEOUT).redirect(redirect::Policy::none()).build()?,
+            search,
             user_agent: user_agent.into(),
             search_limited: AtomicBool::new(false),
         })
@@ -44,7 +111,7 @@ impl Web {
     }
 
     pub async fn search(&self, query: &str, count: u64) -> Result<Value> {
-        let key = self.brave_key.as_deref().ok_or_else(|| anyhow!("no Brave Search API key is set"))?;
+        let service = self.search.as_deref().ok_or_else(|| anyhow!("no search service is set"))?;
         let query = query.trim();
         if query.is_empty() {
             bail!("query is empty");
@@ -52,25 +119,19 @@ impl Web {
         if self.search_limited.load(Ordering::Relaxed) {
             bail!("{SEARCH_LIMITED}");
         }
-        let mut url = Url::parse("https://api.search.brave.com/res/v1/web/search")?;
-        url.query_pairs_mut().append_pair("q", query).append_pair("count", &count.clamp(1, 10).to_string());
-        let resp = self.client.get(url).header("X-Subscription-Token", key).header("Accept", "application/json").send().await?;
+        let resp = service.request(&self.client, query, count.clamp(1, 10)).send().await?;
         let status = resp.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.search_limited.store(true, Ordering::Relaxed);
-            bail!("{SEARCH_LIMITED}");
-        }
         if !status.is_success() {
-            bail!("brave search failed: HTTP {status}");
+            let body: Value = resp.json().await.unwrap_or_default();
+            let code = service.error_code(&body).map_or_else(String::new, |c| format!("{c}, "));
+            let failed = format!("{}: {code}HTTP {}", service.name(), status.as_u16());
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.search_limited.store(true, Ordering::Relaxed);
+                bail!("{failed}. {SEARCH_LIMITED}");
+            }
+            bail!("{failed}");
         }
-        let body: Value = resp.json().await?;
-        let results: Vec<Value> = body["web"]["results"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .map(|r| json!({"title": r["title"], "url": r["url"], "description": r["description"]}))
-            .collect();
+        let results = service.hits(&resp.json().await?);
         Ok(json!({"results": results}))
     }
 
@@ -115,10 +176,10 @@ impl Web {
     }
 }
 
-/// `web_search` (only when a Brave key is set) and `web_fetch`.
+/// `web_search` (only with a search service) and `web_fetch`.
 pub fn tools<C: Send>(web: Arc<Web>) -> Vec<Box<dyn Tool<C>>> {
     let mut v: Vec<Box<dyn Tool<C>>> = Vec::new();
-    if web.brave_key.is_some() {
+    if web.search.is_some() {
         v.push(Box::new(Search(Arc::clone(&web))));
     }
     v.push(Box::new(Fetch(web)));
@@ -277,6 +338,57 @@ mod tests {
         let h = "<html><head><style>p{x}</style><script>alert('<p>')</script></head>\
                  <body><h1>Title</h1><p>a &amp; b&nbsp; c</p><SCRIPT src=x></SCRIPT><div>d</div></body></html>";
         assert_eq!(html_to_text(h), "Title\na & b c\nd");
+    }
+
+    #[test]
+    fn brave_request_and_answer() {
+        let b = search_service("brave", "k".into()).unwrap();
+        let url = |q| b.request(&reqwest::Client::new(), q, 5).build().unwrap().url().to_string();
+        assert_eq!(url("a b"), "https://api.search.brave.com/res/v1/web/search?q=a+b&count=5&text_decorations=false");
+        assert!(url("炉").ends_with("&country=JP&search_lang=ja") && url("いろり").ends_with("ja"));
+        let hit = Hit { title: "T".into(), url: "https://a.example/".into(), description: String::new() };
+        assert_eq!(b.hits(&json!({"web": {"results": [{"title": "T", "url": "https://a.example/"}]}})), [hit]);
+        assert!(b.hits(&json!({"query": {}})).is_empty());
+        assert_eq!(b.error_code(&json!({"error": {"code": "QUOTA_LIMITED"}})).as_deref(), Some("QUOTA_LIMITED"));
+        assert!(search_service("nope", "k".into()).is_none());
+    }
+
+    /// A service on a local port that always answers `status` with `body`, counting requests.
+    struct Local(String);
+    impl SearchService for Local {
+        fn name(&self) -> &'static str {
+            "Local"
+        }
+        fn request(&self, client: &reqwest::Client, _: &str, _: u64) -> reqwest::RequestBuilder {
+            client.get(&self.0)
+        }
+        fn hits(&self, _: &Value) -> Vec<Hit> {
+            vec![]
+        }
+        fn error_code(&self, body: &Value) -> Option<String> {
+            body["code"].as_str().map(str::to_string)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_search_names_the_service_and_429_stops_the_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (status, body) in [(422, r#"{"code":"BAD_KEY"}"#), (429, "busy")] {
+                let (mut c, _) = l.accept().await.unwrap();
+                let _ = c.read(&mut [0; 2048]).await.unwrap();
+                let head = format!("HTTP/1.1 {status} x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                c.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let web = Web::with_search(Some(Box::new(Local(url))), "t/0").unwrap();
+        assert_eq!(web.search("q", 5).await.unwrap_err().to_string(), "Local: BAD_KEY, HTTP 422");
+        assert!(web.search("q", 5).await.unwrap_err().to_string().starts_with("Local: HTTP 429. "));
+        server.await.unwrap();
+        // the server is gone: this one fails without a request
+        assert_eq!(web.search("q", 5).await.unwrap_err().to_string(), SEARCH_LIMITED);
     }
 
     #[test]
