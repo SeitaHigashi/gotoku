@@ -1,4 +1,5 @@
-//! The tool loop: LLM <-> tools until the model stops calling tools, calls `done`, or hits max steps.
+//! The tool loop: LLM <-> tools until the model stops calling tools, calls `done` (or a tool
+//! that ends the turn), or hits max steps.
 //!
 //! Besides running tools, the loop carries the guards that keep a small model on track; each can be
 //! turned off in [`LoopConfig`]:
@@ -8,6 +9,7 @@
 //! - a block on the same call repeated again and again ([`LoopConfig::max_repeats`])
 //! - clipping of long tool results and masking of old ones ([`crate::context`])
 //! - short notes: rounds left, an empty reply, arguments cut off by the length limit ([`LoopConfig::coach`])
+//! - a refusal of `done` before any answer to the user ([`LoopConfig::require_answer`])
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -16,11 +18,12 @@ use serde_json::{json, Value};
 use crate::context::{approx_tokens, clip, mask_observations, LATE_RESULTS};
 use crate::llm::{Content, Delta, Llm, Message, Part, Reply, ToolCall, Usage};
 use crate::repair::{calls_from_text, match_name, repair_args};
-use crate::tool::{check_args, function, opt_str, parse_args, Output, Toolbox};
+use crate::tool::{check_args, function, numbers_to_strings, opt_str, parse_args, Output, Toolbox};
 
 pub struct LoopConfig {
     pub max_steps: usize,
-    /// Offer a `done` tool that ends the turn.
+    /// Offer a `done` tool that ends the turn. An app's own `done` in the [`Toolbox`] takes its place
+    /// (it ends the turn with [`Output::end`]).
     pub done_tool: bool,
     /// What a reply without tool calls does. `None`: it ends the turn ([`EndReason::NoToolCall`]).
     /// `Some(note)`: the note goes back as a user message and the loop goes on, so only `done` (or
@@ -41,9 +44,11 @@ pub struct LoopConfig {
     /// Tool results kept whole when masking.
     pub keep_recent: usize,
     /// Short `(system)` notes that steer a small model: two rounds before `max_steps`, after an empty
-    /// reply (once per turn), when `done` comes before any answer to the user (refused once per turn),
-    /// and when tool arguments were cut off by the output length limit.
+    /// reply (once per turn), and when tool arguments were cut off by the output length limit.
     pub coach: bool,
+    /// Refuse the built-in `done` once per turn when it comes before any answer to the user (text, or
+    /// `reply`). Turn it off when nobody waits for an answer, or when the app answers through other tools.
+    pub require_answer: bool,
 }
 
 impl Default for LoopConfig {
@@ -58,6 +63,7 @@ impl Default for LoopConfig {
             context_budget: None,
             keep_recent: 2,
             coach: true,
+            require_answer: true,
         }
     }
 }
@@ -207,7 +213,8 @@ pub async fn run<C: Send, H: Hooks>(
     cfg: &LoopConfig,
 ) -> Result<Outcome> {
     let mut schemas = tools.schemas();
-    if cfg.done_tool {
+    let own_done = cfg.done_tool && tools.get("done").is_none();
+    if own_done {
         schemas.push(done_schema());
     }
     let known: Vec<String> = schemas.iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect();
@@ -323,10 +330,10 @@ pub async fn run<C: Send, H: Hooks>(
             if c.function.name == "reply" && args.as_ref().is_ok_and(|a| opt_str(a, "text").is_some()) {
                 answered = true;
             }
-            let (value, imgs) = if cfg.done_tool && c.function.name == "done" {
+            let (value, imgs) = if own_done && c.function.name == "done" {
                 out.summary = args.as_ref().ok().and_then(|a| opt_str(a, "summary")).map(String::from);
                 hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
-                let silent = cfg.coach && !answered && !silent_done_noted;
+                let silent = cfg.require_answer && !answered && !silent_done_noted;
                 silent_done_noted |= silent;
                 let mut refused = if silent { Some(SILENT_DONE.to_string()) } else { hooks.refuse_end() };
                 if refused.is_none() {
@@ -350,6 +357,7 @@ pub async fn run<C: Send, H: Hooks>(
                 (json!({"error": why}), Vec::new())
             } else {
                 let o = dispatch(tools, ctx, hooks, c, args, &known).await;
+                ended |= o.end;
                 (o.value, o.images)
             };
             hooks.on_tool_result(c, &value, imgs.len());
@@ -418,12 +426,16 @@ async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mu
     let Some(tool) = tools.get(&c.function.name) else {
         return err(format!("unknown tool: {}; the tools are: {}", c.function.name, known.join(", ")));
     };
+    let schema = tool.schema();
     let args = match args {
-        Ok(a) => a,
-        Err(e) => return err(format!("{e}; expected arguments like {}", crate::tool::example_args(&tool.schema()))),
+        Ok(mut a) => {
+            numbers_to_strings(&schema, &mut a);
+            a
+        }
+        Err(e) => return err(format!("{e}; expected arguments like {}", crate::tool::example_args(&schema))),
     };
     hooks.on_tool_start(c, &args);
-    if let Err(e) = check_args(&tool.schema(), &args) {
+    if let Err(e) = check_args(&schema, &args) {
         return err(e);
     }
     if tool.needs_approval(&args) && !hooks.approve(c, &args).await {
@@ -464,7 +476,7 @@ mod tests {
         }
         async fn call(&self, ctx: &mut Vec<String>, _: Value) -> Result<Output> {
             ctx.push("risky ran".into());
-            Ok(Output { value: json!({"ok": true}), images: vec![Part::image("image/png", b"x")] })
+            Ok(Output { value: json!({"ok": true}), images: vec![Part::image("image/png", b"x")], end: false })
         }
     }
 
@@ -518,10 +530,45 @@ mod tests {
         let llm = ScriptedLlm::new(vec![reply(vec![call("done", json!({}))]), reply(vec![call("done", json!({}))])]);
         let mut h = Rec { refuse_once: true, ..Default::default() };
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { coach: false, ..Default::default() }).await.unwrap();
+        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut h, &LoopConfig { coach: false, require_answer: false, ..Default::default() }).await.unwrap();
         assert_eq!(o.end, EndReason::Done);
         assert_eq!(h.log[0], r#"done -> {"error":"say something first"} (0 img)"#);
         assert_eq!(o.calls.len(), 2);
+    }
+
+    /// An app's own `done`: refuses once through its result, then ends the turn.
+    struct OwnDone;
+    #[async_trait]
+    impl Tool<Vec<String>> for OwnDone {
+        fn schema(&self) -> Value {
+            function("done", "Mine.", json!({"mood": {"type": "string"}}), &["mood"])
+        }
+        async fn call(&self, ctx: &mut Vec<String>, args: Value) -> Result<Output> {
+            ctx.push(req_str(&args, "mood")?.into());
+            anyhow::ensure!(ctx.len() > 1, "not yet");
+            Ok(Output { end: true, ..json!({"ok": true}).into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_tool_ends_the_turn_and_replaces_done() {
+        let done = |mood: Value| reply(vec![call("done", json!({"mood": mood}))]);
+        let llm = ScriptedLlm::new(vec![done(json!("a")), reply(vec![call("done", json!({"mood": 7})), call("add", json!({"note": "same round"}))])]);
+        let (mut msgs, mut ctx, mut h) = (vec![Message::new("user", "go")], Vec::new(), Rec::default());
+        let mut tb = tools();
+        tb.add(OwnDone);
+        let o = run(&llm, &mut msgs, &tb, &mut ctx, &mut h, &LoopConfig::default()).await.unwrap();
+        assert_eq!((o.end, o.steps), (EndReason::Done, 2));
+        assert_eq!(ctx, ["a", "7", "same round"], "the number arrives as a string; the round is finished");
+        assert_eq!(msgs[2].text(), r#"{"error":"not yet"}"#, "neither SILENT_DONE nor the built-in done");
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_reader_may_end_silently() {
+        let llm = ScriptedLlm::new(vec![reply(vec![call("done", json!({"summary": "s"}))])]);
+        let cfg = LoopConfig { require_answer: false, ..Default::default() };
+        let o = run(&llm, &mut vec![Message::new("user", "go")], &tools(), &mut Vec::new(), &mut NoHooks, &cfg).await.unwrap();
+        assert_eq!((o.end, o.steps), (EndReason::Done, 1));
     }
 
     #[tokio::test]
@@ -599,7 +646,8 @@ mod tests {
             text("<tool_call>{\"name\": \"done\", \"arguments\": {\"summary\": \"added two\"}}</tool_call>"),
         ]);
         let (mut msgs, mut ctx) = (vec![], Vec::new());
-        let o = run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { coach: false, ..Default::default() }).await.unwrap();
+        let o =
+            run(&llm, &mut msgs, &tools(), &mut ctx, &mut NoHooks, &LoopConfig { coach: false, require_answer: false, ..Default::default() }).await.unwrap();
         assert_eq!(ctx, ["a", "b"]);
         assert_eq!(o.repairs, 3);
         assert_eq!(o.end, EndReason::Done);
@@ -746,7 +794,7 @@ mod tests {
         tools.add(Add);
         let mut msgs = vec![Message::new("user", "go")];
         let mut hooks = Late { rounds: vec![None, Some("one"), None, Some("two")], end: vec!["three"] };
-        let cfg = LoopConfig { nudge: Some(NUDGE.into()), coach: false, ..Default::default() };
+        let cfg = LoopConfig { nudge: Some(NUDGE.into()), coach: false, require_answer: false, ..Default::default() };
         let mut ctx = Vec::new();
         let out = run(&llm, &mut msgs, &tools, &mut ctx, &mut hooks, &cfg).await.unwrap();
         assert_eq!((out.end, out.steps, out.blocked), (EndReason::Done, 6, 0));

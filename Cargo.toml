@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/SeitaHigashi/gotoku"
 
 [features]
-default = ["web", "memory"]
+default = []
 web = []
 memory = ["dep:rusqlite"]
 
@@ -25,7 +25,7 @@ tracing = "0.1"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 
-# Needless clones; run `cargo clippy --all-targets`.
+# Needless clones; run `cargo clippy --all-targets --all-features`.
 [lints.clippy]
 redundant_clone = "warn"
 needless_pass_by_value = "warn"

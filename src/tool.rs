@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::llm::Part;
 
-/// What a tool returns: a JSON value for the model, and images to show it.
+/// What a tool returns: a JSON value for the model, images to show it, and whether the turn is over.
 ///
 /// OpenAI-compatible servers only take text in `role: "tool"` messages, so the loop sends
 /// images in a `user` message right after the tool results.
@@ -14,11 +14,14 @@ use crate::llm::Part;
 pub struct Output {
     pub value: Value,
     pub images: Vec<Part>,
+    /// Ends the turn as [`crate::agent::EndReason::Done`] once this round's calls have run. The tool has
+    /// the last word: the end hooks are not asked, so return an `Err` to refuse the end instead.
+    pub end: bool,
 }
 
 impl From<Value> for Output {
     fn from(value: Value) -> Self {
-        Self { value, images: Vec::new() }
+        Self { value, images: Vec::new(), end: false }
     }
 }
 
@@ -57,13 +60,22 @@ impl<C: Send> Toolbox<C> {
         Self::default()
     }
 
+    /// Adds a tool. It replaces one with the same name, so an app can swap in its own version.
     pub fn add(&mut self, t: impl Tool<C> + 'static) -> &mut Self {
-        self.tools.push(Box::new(t));
+        self.put(Box::new(t));
         self
     }
 
+    fn put(&mut self, t: Box<dyn Tool<C>>) {
+        let name = t.name();
+        match self.tools.iter_mut().find(|o| o.name() == name) {
+            Some(old) => *old = t,
+            None => self.tools.push(t),
+        }
+    }
+
     pub fn extend(&mut self, ts: Vec<Box<dyn Tool<C>>>) -> &mut Self {
-        self.tools.extend(ts);
+        ts.into_iter().for_each(|t| self.put(t));
         self
     }
 
@@ -141,6 +153,15 @@ pub fn check_args(schema: &Value, args: &Value) -> std::result::Result<(), Strin
         return Ok(());
     }
     Err(format!("{}; expected arguments like {}", problems.join("; "), example_args(schema)))
+}
+
+/// Turns numbers into strings where the schema wants a string: models often write an id as a number.
+pub(crate) fn numbers_to_strings(schema: &Value, args: &mut Value) {
+    for (key, spec) in schema["function"]["parameters"]["properties"].as_object().into_iter().flatten() {
+        if let Some(v) = args.get_mut(key).filter(|v| v.is_number() && spec["type"] == "string") {
+            *v = v.to_string().into();
+        }
+    }
 }
 
 /// A one-line sketch of a function's arguments, e.g. `{"query": "<string>", "count": <integer>}`.
@@ -238,6 +259,33 @@ mod tests {
         assert!(e.contains("\"mode\" must be one of \"web\", \"news\""), "{e}");
         assert!(e.ends_with(r#"expected arguments like {"count": <integer> (optional), "mode": "web"|"news" (optional), "query": "<string>"}"#), "{e}");
         assert!(check_args(&s, &json!({"query": null})).is_err());
+    }
+
+    #[test]
+    fn numbers_become_strings_only_where_the_schema_says_so() {
+        let s = function("f", "", json!({"id": {"type": "string"}, "n": {"type": "integer"}}), &[]);
+        let mut a = json!({"id": 1300000000000000001u64, "n": 2, "other": 3});
+        numbers_to_strings(&s, &mut a);
+        assert_eq!(a, json!({"id": "1300000000000000001", "n": 2, "other": 3}));
+    }
+
+    #[test]
+    fn a_tool_replaces_one_with_the_same_name() {
+        struct Named(&'static str, &'static str);
+        #[async_trait]
+        impl Tool<()> for Named {
+            fn schema(&self) -> Value {
+                function(self.0, self.1, json!({}), &[])
+            }
+            async fn call(&self, _: &mut (), _: Value) -> Result<Output> {
+                Ok(json!({}).into())
+            }
+        }
+        let mut tb = Toolbox::<()>::new();
+        tb.add(Named("a", "old")).add(Named("b", ""));
+        tb.extend(vec![Box::new(Named("a", "new"))]);
+        assert_eq!(tb.names(), ["a", "b"]);
+        assert_eq!(tb.get("a").unwrap().schema()["function"]["description"], "new");
     }
 
     #[tokio::test]

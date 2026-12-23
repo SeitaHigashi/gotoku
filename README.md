@@ -7,8 +7,8 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 | Module | What |
 |---|---|
 | `llm` | `/chat/completions` client: hand-written wire types, SSE streaming (text, `reasoning_content`, inline `<think>`, tool-call deltas, usage), image parts, `GET /models` |
-| `tool` | `Tool` trait (schema, handler, `needs_approval`), `Toolbox`, argument helpers |
-| `agent` | the loop: LLM ↔ tools until no tool call, `done`, or `max_steps` (15); approval hook; an end guard; results that arrive after their call (`Hooks::late`, `late_at_end`: the turn waits for them); repair, schema checks with the expected shape in the error, a repeat-call block, result clipping, observation masking past a token budget, and short `(system)` notes (rounds left, empty reply); tool images go to the model in a `user` message. With `nudge` set, plain text no longer ends the turn and the model talks through a `reply` tool (`reply_schema`), streamed via `Delta::ToolArgs` + `text::partial_json_str` |
+| `tool` | `Tool` trait (schema, handler, `needs_approval`), `Output` (a tool can end the turn with `end`), `Toolbox` (a later tool replaces one with the same name, the built-in `done` included), argument helpers |
+| `agent` | the loop: LLM ↔ tools until no tool call, `done`, or `max_steps` (15); approval hook; an end guard; results that arrive after their call (`Hooks::late`, `late_at_end`: the turn waits for them); repair, schema checks with the expected shape in the error, a repeat-call block, result clipping, observation masking past a token budget, and short `(system)` notes (rounds left, empty reply); `done` before any answer is refused once (`require_answer`); tool images go to the model in a `user` message. With `nudge` set, plain text no longer ends the turn and the model talks through a `reply` tool (`reply_schema`), streamed via `Delta::ToolArgs` + `text::partial_json_str` |
 | `repair` | bounded repair of malformed tool calls (fenced or prose-wrapped arguments, trailing commas, near-miss names, `<tool_call>` blocks written as text), counted in `Outcome::repairs` |
 | `context` | `clip` for long tool results (head + tail) and `mask_observations` to replace old tool output and tool images with short notes |
 | `web` | `web_search` (Brave, only with a key; another service implements `SearchService`) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
@@ -28,12 +28,17 @@ Rules carried over from kiki: guard in code, not in the prompt; tool errors go b
 
 ```toml
 [dependencies]
-gotoku = { git = "https://github.com/SeitaHigashi/gotoku" }
+gotoku = { git = "https://github.com/SeitaHigashi/gotoku", features = ["web"] }
 ```
 
-Features: `web`, `memory` (both on by default; `memory` pulls in bundled SQLite).
+Features, all off by default: `web`, `memory` (pulls in bundled SQLite; an app with its own `rusqlite`
+needs the same version, or leaves `memory` off).
 
-Develop: `cargo test && cargo clippy --all-targets`, keeping both clean (`[lints.clippy]` in `Cargo.toml`).
+What goes in gotoku: parts that mean the same in an app that knows nothing of Discord or a desktop panel.
+Everything else is a tool the app registers. An app that answers through its own tools, or that nobody
+is waiting on, sets `LoopConfig::require_answer` to false.
+
+Develop: `cargo test --all-features && cargo clippy --all-targets --all-features`, keeping both clean (`[lints.clippy]` in `Cargo.toml`).
 
 Not here yet: kiki's bubblewrap sandbox and egress proxy, and the dry-run fixture runner. They move over
 when an app other than kiki needs them.

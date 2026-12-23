@@ -111,7 +111,7 @@ const TASKS: &[Task] = &[
 ];
 
 fn legacy() -> LoopConfig {
-    LoopConfig { max_steps: 10, max_repeats: 0, repair: false, max_result_chars: 0, coach: false, ..Default::default() }
+    LoopConfig { max_steps: 10, max_repeats: 0, repair: false, max_result_chars: 0, coach: false, require_answer: false, ..Default::default() }
 }
 
 fn guarded() -> LoopConfig {
