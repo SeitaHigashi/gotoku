@@ -36,6 +36,7 @@ impl Llm for ScriptedLlm {
 }
 
 /// A tool call with JSON arguments.
+#[allow(clippy::needless_pass_by_value, reason = "called with json!(..) literals")]
 pub fn call(name: &str, args: Value) -> ToolCall {
     ToolCall { id: format!("call_{name}"), kind: "function".into(), function: FunctionCall { name: name.into(), arguments: args.to_string() } }
 }

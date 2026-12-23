@@ -323,7 +323,7 @@ mod tests {
 
     fn scope(store: &Arc<Mutex<MemoryStore>>, visible: &[&str], save_to: &str, now_ms: i64) -> MemoryScope {
         MemoryScope {
-            store: store.clone(),
+            store: Arc::clone(store),
             visible: visible.iter().map(|s| s.to_string()).collect(),
             save_to: save_to.into(),
             by: "test".into(),
