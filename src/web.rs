@@ -75,6 +75,11 @@ impl Web {
     }
 
     pub async fn fetch(&self, url: &str) -> Result<Value> {
+        self.fetch_within(url, |_| true).await
+    }
+
+    /// [`Web::fetch`] that follows a redirect only to a url `may_follow` accepts; any other fails, naming the target.
+    pub async fn fetch_within(&self, url: &str, may_follow: impl Fn(&Url) -> bool) -> Result<Value> {
         let mut url = Url::parse(url.trim()).map_err(|e| anyhow!("invalid url: {e}"))?;
         for _ in 0..=MAX_REDIRECTS {
             let addr = public_addr(&url).await?;
@@ -87,7 +92,7 @@ impl Web {
             let status = resp.status();
             if status.is_redirection() {
                 let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| anyhow!("redirect without location"))?;
-                url = url.join(loc)?;
+                url = follow(&url, loc, &may_follow)?;
                 continue;
             }
             if !status.is_success() {
@@ -195,6 +200,15 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Where a redirect from `url` leads, if `may_follow` accepts it.
+fn follow(url: &Url, location: &str, may_follow: impl Fn(&Url) -> bool) -> Result<Url> {
+    let to = url.join(location)?;
+    if !may_follow(&to) {
+        bail!("not followed: the page redirects to {to}. Fetch that url to open it");
+    }
+    Ok(to)
+}
+
 /// Resolve `url`'s host and return a public address to pin the connection to.
 async fn public_addr(url: &Url) -> Result<SocketAddr> {
     if !matches!(url.scheme(), "http" | "https") {
@@ -284,6 +298,16 @@ mod tests {
         let names = |w: Web| tools::<()>(Arc::new(w)).iter().map(|t| t.name()).collect::<Vec<_>>();
         assert_eq!(names(Web::new(None, "t/0").unwrap()), ["web_fetch"]);
         assert_eq!(names(Web::new(Some("k".into()), "t/0").unwrap()), ["web_search", "web_fetch"]);
+    }
+
+    #[test]
+    fn redirects_only_where_allowed() {
+        let from = Url::parse("https://a.example/x/y").unwrap();
+        let same = |u: &Url| u.host_str() == Some("a.example");
+        assert_eq!(follow(&from, "../z", same).unwrap().as_str(), "https://a.example/z");
+        let e = follow(&from, "https://b.example/?q=1", same).unwrap_err().to_string();
+        assert!(e.contains("https://b.example/?q=1"), "{e}");
+        assert!(follow(&from, "//b.example/", same).is_err());
     }
 
     #[tokio::test]
