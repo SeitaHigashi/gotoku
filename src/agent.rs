@@ -125,6 +125,11 @@ pub trait Hooks: Send {
     async fn late_at_end(&mut self) -> Option<String> {
         None
     }
+    /// The images that belong to the late results just handed over, asked after each `Some` of
+    /// [`Hooks::late`] or [`Hooks::late_at_end`]. They follow the results in a user message of their own.
+    fn late_images(&mut self) -> Vec<Part> {
+        Vec::new()
+    }
 }
 
 /// A [`Hooks`] that watches nothing and approves nothing.
@@ -188,8 +193,17 @@ pub fn push_note(msgs: &mut Vec<Message>, note: String) {
     msgs.push(Message::new("user", note));
 }
 
-/// Adds late results as their own user message, or before the loop's own note when that is the last one.
-fn push_late(msgs: &mut Vec<Message>, late: &str) {
+/// Adds late results as their own user message, or before the loop's own note when that is the last one;
+/// their images come after, labelled like a tool's so masking treats them the same.
+fn push_late(msgs: &mut Vec<Message>, late: &str, images: Vec<Part>) {
+    push_late_text(msgs, late);
+    if !images.is_empty() {
+        let label = Part::Text { text: format!("{}late results]", crate::context::TOOL_IMAGES) };
+        msgs.push(Message::with_parts("user", [label].into_iter().chain(images).collect()));
+    }
+}
+
+fn push_late_text(msgs: &mut Vec<Message>, late: &str) {
     let text = format!("{LATE_RESULTS}\n{late}");
     if let Some(Message { role, content: Some(Content::Text(t)), .. }) = msgs.last_mut() {
         if role == "user" && t.starts_with("(system)") {
@@ -230,7 +244,7 @@ pub async fn run<C: Send, H: Hooks>(
     let mut silent_done_noted = false;
     for step in 0..cfg.max_steps {
         if let Some(late) = hooks.late().await {
-            push_late(msgs, &late);
+            push_late(msgs, &late, hooks.late_images());
             // something new came in: the same call (such as a wait) makes sense again
             (last_call, streak) = (None, 0);
         }
@@ -304,12 +318,12 @@ pub async fn run<C: Send, H: Hooks>(
                 msgs.push(Message::new("user", note.clone()));
                 continue;
             }
-            if let Some(why) = hooks.refuse_end() {
-                msgs.push(Message::new("user", why));
+            if let Some(late) = hooks.late_at_end().await {
+                push_late(msgs, &late, hooks.late_images());
                 continue;
             }
-            if let Some(late) = hooks.late_at_end().await {
-                push_late(msgs, &late);
+            if let Some(why) = hooks.refuse_end() {
+                msgs.push(Message::new("user", why));
                 continue;
             }
             out.end = EndReason::NoToolCall;
@@ -333,13 +347,16 @@ pub async fn run<C: Send, H: Hooks>(
             let (value, imgs) = if own_done && c.function.name == "done" {
                 out.summary = args.as_ref().ok().and_then(|a| opt_str(a, "summary")).map(String::from);
                 hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
-                let silent = cfg.require_answer && !answered && !silent_done_noted;
-                silent_done_noted |= silent;
-                let mut refused = if silent { Some(SILENT_DONE.to_string()) } else { hooks.refuse_end() };
-                if refused.is_none() {
-                    late = hooks.late_at_end().await;
-                    refused = late.is_some().then(|| LATE_DONE.to_string());
-                }
+                // open work first: the answer may depend on it, so `done` also works as "wait for it"
+                late = hooks.late_at_end().await;
+                let refused = if late.is_some() {
+                    Some(LATE_DONE.to_string())
+                } else if cfg.require_answer && !answered && !silent_done_noted {
+                    silent_done_noted = true;
+                    Some(SILENT_DONE.to_string())
+                } else {
+                    hooks.refuse_end()
+                };
                 match refused {
                     Some(why) => (json!({"error": why}), Vec::new()),
                     None => {
@@ -377,7 +394,7 @@ pub async fn run<C: Send, H: Hooks>(
             msgs.push(Message::with_parts("user", parts));
         }
         if let Some(late) = late {
-            push_late(msgs, &late);
+            push_late(msgs, &late, hooks.late_images());
             (last_call, streak) = (None, 0);
         }
         if ended {
@@ -806,5 +823,28 @@ mod tests {
         assert!(last[last.len() - 2].text().contains("not done yet"));
         assert_eq!(last.last().unwrap().text(), format!("{LATE_RESULTS}\nthree"));
         assert_eq!(ctx.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn done_waits_for_open_work_before_asking_for_an_answer() {
+        struct Shot(Vec<Part>);
+        #[async_trait]
+        impl Hooks for Shot {
+            async fn late_at_end(&mut self) -> Option<String> {
+                (!self.0.is_empty()).then(|| "shot".into())
+            }
+            fn late_images(&mut self) -> Vec<Part> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let done = || reply(vec![call("done", json!({"summary": "x"}))]);
+        let llm = ScriptedLlm::new(vec![done(), done(), done()]);
+        let mut msgs = vec![Message::new("user", "go")];
+        let out = run(&llm, &mut msgs, &tools(), &mut Vec::new(), &mut Shot(vec![Part::image("image/png", b"x")]), &LoopConfig::default()).await.unwrap();
+        assert_eq!((out.end, out.steps), (EndReason::Done, 3));
+        assert!(msgs[2].text().contains(LATE_DONE), "{}", msgs[2].text());
+        assert_eq!(msgs[3].text(), format!("{LATE_RESULTS}\nshot"));
+        assert!(matches!(&msgs[4].content, Some(Content::Parts(p)) if p.len() == 2) && msgs[4].text() == "[images returned by late results]");
+        assert!(msgs[6].text().contains(SILENT_DONE), "{}", msgs[6].text());
     }
 }
