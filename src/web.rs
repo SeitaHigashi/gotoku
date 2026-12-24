@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,6 +15,9 @@ use crate::text::truncate;
 use crate::tool::{function, req_str, Output, Tool};
 
 const SEARCH_LIMITED: &str = "search is limited (HTTP 429): do not search again this turn; answer with what you have";
+const NO_PASSAGES: &str = "the search key has no page passages: text is a short description, web_fetch a url to read the page";
+/// Before the second request of a search: plans may allow one request a second, refused ones included.
+const FALLBACK_WAIT: Duration = Duration::from_millis(1100);
 /// Chars of one result and of all results together, counted as JSON: under the 8000 at which the loop cuts the middle out.
 const HIT_CHARS: usize = 2000;
 const HITS_CHARS: usize = 6000;
@@ -34,6 +37,10 @@ pub trait SearchService: Send + Sync {
     fn hits(&self, body: &Value) -> Vec<Hit>;
     /// The service's own name for what went wrong, from the body of a failed answer.
     fn error_code(&self, body: &Value) -> Option<String>;
+    /// A service that answers with descriptions only, for a key that `code` says may not get passages.
+    fn descriptions(&self, _code: &str) -> Option<Box<dyn SearchService>> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -50,15 +57,17 @@ pub struct Hit {
 /// The service with this id, or None when the id is unknown.
 pub fn search_service(id: &str, key: String) -> Option<Box<dyn SearchService>> {
     match id {
-        "brave" => Some(Box::new(Brave { key })),
+        "brave" => Some(Box::new(Brave { key, descriptions: false })),
         _ => None,
     }
 }
 
 /// Brave's LLM Context: passages of the pages that match,
-/// <https://api-dashboard.search.brave.com/documentation/services/llm-context>.
+/// <https://api-dashboard.search.brave.com/documentation/services/llm-context>; or its Web Search, with
+/// a description per page, for a key without LLM Context.
 pub struct Brave {
-    pub key: String,
+    key: String,
+    descriptions: bool,
 }
 
 impl SearchService for Brave {
@@ -67,14 +76,26 @@ impl SearchService for Brave {
     }
     fn request(&self, client: &reqwest::Client, query: &str, count: u64) -> reqwest::RequestBuilder {
         let count = count.to_string();
-        let mut q = vec![("q", query), ("maximum_number_of_urls", &count), ("maximum_number_of_tokens", "4096")];
+        let (path, mut q) = if self.descriptions {
+            ("web/search", vec![("q", query), ("count", &*count), ("text_decorations", "false")])
+        } else {
+            ("llm/context", vec![("q", query), ("maximum_number_of_urls", &*count), ("maximum_number_of_tokens", "4096")])
+        };
         if has_japanese(query) {
             q.extend([("country", "JP"), ("search_lang", "ja")]); // the defaults are US / en
         }
-        client.get("https://api.search.brave.com/res/v1/llm/context").query(&q).header("X-Subscription-Token", &self.key).header("Accept", "application/json")
+        client
+            .get(format!("https://api.search.brave.com/res/v1/{path}"))
+            .query(&q)
+            .header("X-Subscription-Token", &self.key)
+            .header("Accept", "application/json")
     }
     fn hits(&self, body: &Value) -> Vec<Hit> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        if self.descriptions {
+            let results = body["web"]["results"].as_array().map(Vec::as_slice).unwrap_or_default();
+            return results.iter().map(|r| Hit { title: text(&r["title"]), url: text(&r["url"]), date: None, text: text(&r["description"]) }).collect();
+        }
         let pages = body["grounding"]["generic"].as_array().map(Vec::as_slice).unwrap_or_default();
         let hit = |p: &Value| Hit {
             title: text(&p["title"]),
@@ -87,6 +108,10 @@ impl SearchService for Brave {
     }
     fn error_code(&self, body: &Value) -> Option<String> {
         body["error"]["code"].as_str().map(str::to_string)
+    }
+    fn descriptions(&self, code: &str) -> Option<Box<dyn SearchService>> {
+        let refused = !self.descriptions && matches!(code, "API_KEY_NOT_GRANTED" | "OPTION_NOT_IN_PLAN");
+        refused.then(|| Box::new(Brave { key: self.key.clone(), descriptions: true }) as _)
     }
 }
 
@@ -122,6 +147,8 @@ pub struct Web {
     /// For searches only; no redirects, so a key header never goes to another host.
     client: reqwest::Client,
     search: Option<Box<dyn SearchService>>,
+    /// Takes over from `search` once that refused the key passages.
+    descriptions: OnceLock<Box<dyn SearchService>>,
     user_agent: String,
     /// web_search hit a rate limit; later searches fail without a request until [`Web::reset`].
     search_limited: AtomicBool,
@@ -138,6 +165,7 @@ impl Web {
         Ok(Self {
             client: reqwest::Client::builder().timeout(TIMEOUT).redirect(redirect::Policy::none()).build()?,
             search,
+            descriptions: OnceLock::new(),
             user_agent: user_agent.into(),
             search_limited: AtomicBool::new(false),
         })
@@ -149,7 +177,7 @@ impl Web {
     }
 
     pub async fn search(&self, query: &str, count: u64) -> Result<Value> {
-        let service = self.search.as_deref().ok_or_else(|| anyhow!("no search service is set"))?;
+        let first = self.search.as_deref().ok_or_else(|| anyhow!("no search service is set"))?;
         let query = query.trim();
         if query.is_empty() {
             bail!("query is empty");
@@ -157,19 +185,39 @@ impl Web {
         if self.search_limited.load(Ordering::Relaxed) {
             bail!("{SEARCH_LIMITED}");
         }
-        let resp = service.request(&self.client, query, count.clamp(1, 10)).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body: Value = resp.json().await.unwrap_or_default();
-            let code = service.error_code(&body).map_or_else(String::new, |c| format!("{c}, "));
-            let failed = format!("{}: {code}HTTP {}", service.name(), status.as_u16());
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                self.search_limited.store(true, Ordering::Relaxed);
-                bail!("{failed}. {SEARCH_LIMITED}");
-            }
-            bail!("{failed}");
+        let count = count.clamp(1, 10);
+        if self.descriptions.get().is_none() {
+            let (code, failed) = match self.ask(first, query, count).await? {
+                Ok(hits) => return Ok(json!({"results": hits})),
+                Err(e) => e,
+            };
+            let Some(other) = first.descriptions(&code) else { bail!("{failed}") };
+            let _ = self.descriptions.set(other); // a search running beside this one may have been first
+            tokio::time::sleep(FALLBACK_WAIT).await;
         }
-        Ok(json!({"results": fit(service.hits(&resp.json().await?))}))
+        let service = self.descriptions.get().map_or(first, |s| &**s);
+        match self.ask(service, query, count).await? {
+            Ok(hits) => Ok(json!({"results": hits, "note": NO_PASSAGES})),
+            Err((_, failed)) => bail!("{failed}"),
+        }
+    }
+
+    /// One request: the hits cut to size, or the service's error code and the message for the model.
+    async fn ask(&self, service: &dyn SearchService, query: &str, count: u64) -> Result<Result<Vec<Hit>, (String, String)>> {
+        let resp = service.request(&self.client, query, count).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(Ok(fit(service.hits(&resp.json().await?))));
+        }
+        let body: Value = resp.json().await.unwrap_or_default();
+        let code = service.error_code(&body).unwrap_or_default();
+        let sep = if code.is_empty() { "" } else { ", " };
+        let mut failed = format!("{}: {code}{sep}HTTP {}", service.name(), status.as_u16());
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.search_limited.store(true, Ordering::Relaxed);
+            failed = format!("{failed}. {SEARCH_LIMITED}");
+        }
+        Ok(Err((code, failed)))
     }
 
     pub async fn fetch(&self, url: &str) -> Result<Value> {
@@ -407,6 +455,13 @@ mod tests {
         assert!(b.hits(&json!({"grounding": {"generic": []}})).is_empty() && b.hits(&json!({})).is_empty());
         assert_eq!(b.error_code(&json!({"error": {"code": "QUOTA_LIMITED"}})).as_deref(), Some("QUOTA_LIMITED"));
         assert!(search_service("nope", "k".into()).is_none());
+        assert!(b.descriptions("SUBSCRIPTION_TOKEN_INVALID").is_none() && b.descriptions("OPTION_NOT_IN_PLAN").is_some());
+        let d = b.descriptions("API_KEY_NOT_GRANTED").unwrap();
+        let url = d.request(&reqwest::Client::new(), "a b", 5).build().unwrap().url().to_string();
+        assert_eq!(url, "https://api.search.brave.com/res/v1/web/search?q=a+b&count=5&text_decorations=false");
+        let hit = Hit { title: "T".into(), url: "https://a.example/".into(), date: None, text: "D".into() };
+        assert_eq!(d.hits(&json!({"web": {"results": [{"title": "T", "url": "https://a.example/", "description": "D"}]}})), [hit]);
+        assert!(d.hits(&json!({"query": {}})).is_empty() && d.descriptions("API_KEY_NOT_GRANTED").is_none());
     }
 
     #[test]
@@ -436,22 +491,40 @@ mod tests {
         fn error_code(&self, body: &Value) -> Option<String> {
             body["code"].as_str().map(str::to_string)
         }
+        fn descriptions(&self, code: &str) -> Option<Box<dyn SearchService>> {
+            (code == "NOT_GRANTED").then(|| Box::new(Local(self.0.clone())) as _)
+        }
     }
 
-    #[tokio::test]
-    async fn failed_search_names_the_service_and_429_stops_the_turn() {
+    /// Answers one request per entry, then goes away.
+    async fn serve(answers: Vec<(u16, &'static str)>) -> (Web, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", l.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for (status, body) in [(422, r#"{"code":"BAD_KEY"}"#), (429, "busy")] {
+            for (status, body) in answers {
                 let (mut c, _) = l.accept().await.unwrap();
                 let _ = c.read(&mut [0; 2048]).await.unwrap();
                 let head = format!("HTTP/1.1 {status} x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 c.write_all(head.as_bytes()).await.unwrap();
             }
         });
-        let web = Web::with_search(Some(Box::new(Local(url))), "t/0").unwrap();
+        (Web::with_search(Some(Box::new(Local(url))), "t/0").unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn a_key_without_passages_gets_descriptions() {
+        let (web, server) = serve(vec![(403, r#"{"code":"NOT_GRANTED"}"#), (200, "{}"), (200, "{}"), (403, r#"{"code":"NOT_GRANTED"}"#)]).await;
+        let plain = json!({"results": [], "note": NO_PASSAGES});
+        assert_eq!(web.search("q", 5).await.unwrap(), plain);
+        assert_eq!(web.search("q", 5).await.unwrap(), plain); // one request: the refusal is remembered
+        assert_eq!(web.search("q", 5).await.unwrap_err().to_string(), "Local: NOT_GRANTED, HTTP 403");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_search_names_the_service_and_429_stops_the_turn() {
+        let (web, server) = serve(vec![(422, r#"{"code":"BAD_KEY"}"#), (429, "busy")]).await;
         assert_eq!(web.search("q", 5).await.unwrap_err().to_string(), "Local: BAD_KEY, HTTP 422");
         assert!(web.search("q", 5).await.unwrap_err().to_string().starts_with("Local: HTTP 429. "));
         server.await.unwrap();
