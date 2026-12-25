@@ -9,19 +9,30 @@
 //! - a block on the same call repeated again and again ([`LoopConfig::max_repeats`])
 //! - clipping of long tool results and masking of old ones ([`crate::context`])
 //! - short notes: rounds left, an empty reply, arguments cut off by the length limit ([`LoopConfig::coach`])
+//! - for long turns: a progress report asked for after some rounds without one, an end after rounds
+//!   where no tool ran, and older calls folded away when the context is still too big
+//!   ([`LoopConfig::report_every`], [`LoopConfig::stall_rounds`])
 //! - a refusal of `done` before any answer to the user ([`LoopConfig::require_answer`])
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::context::{approx_tokens, clip, mask_observations, LATE_RESULTS};
+use crate::context::{approx_tokens, clip, fold, mask_observations, LATE_RESULTS};
 use crate::llm::{Content, Delta, Llm, Message, Part, Reply, ToolCall, Usage};
 use crate::repair::{calls_from_text, match_name, repair_args};
 use crate::tool::{check_args, function, numbers_to_strings, opt_str, parse_args, Output, Toolbox};
 
 pub struct LoopConfig {
+    /// `usize::MAX`: no limit (set [`LoopConfig::stall_rounds`], so a stuck model still ends).
     pub max_steps: usize,
+    /// After this many rounds without a `reply` call, ask the model for a progress report; if the next
+    /// round brings none, only `reply` is offered. The turn goes on either way. 0: never. Needs a `reply`
+    /// tool in the [`Toolbox`].
+    pub report_every: usize,
+    /// This many rounds in a row in which no tool ran (other than `reply`) end the turn
+    /// ([`EndReason::Stalled`]): plain text, refused or broken calls, repeats. 0: never.
+    pub stall_rounds: usize,
     /// Offer a `done` tool that ends the turn. An app's own `done` in the [`Toolbox`] takes its place
     /// (it ends the turn with [`Output::end`]).
     pub done_tool: bool,
@@ -55,6 +66,8 @@ impl Default for LoopConfig {
     fn default() -> Self {
         Self {
             max_steps: 15,
+            report_every: 0,
+            stall_rounds: 0,
             done_tool: true,
             nudge: None,
             max_repeats: 2,
@@ -74,6 +87,8 @@ pub enum EndReason {
     Done,
     #[default]
     MaxSteps,
+    /// See [`LoopConfig::stall_rounds`].
+    Stalled,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -92,6 +107,8 @@ pub struct Outcome {
     pub blocked: usize,
     /// Messages whose content was masked to fit [`LoopConfig::context_budget`].
     pub masked: usize,
+    /// Rounds since the last `reply` call (or since the start).
+    pub quiet: usize,
     /// The `summary` the model gave `done`.
     pub summary: Option<String>,
 }
@@ -100,6 +117,10 @@ pub struct Outcome {
 #[async_trait]
 pub trait Hooks: Send {
     fn on_delta(&mut self, _d: Delta<'_>) {}
+    /// Before each round, with everything so far: a place to save a long turn.
+    fn on_round(&mut self, _msgs: &[Message]) {}
+    /// A progress report was just asked for; `step` is the round that should bring it.
+    fn on_report(&mut self, _step: usize) {}
     /// After each LLM round (and any repair), before its tool calls run.
     fn on_reply(&mut self, _r: &Reply) {}
     fn on_tool_start(&mut self, _call: &ToolCall, _args: &Value) {}
@@ -140,6 +161,9 @@ pub const DECLINED: &str = "the user declined this action: do not retry it; say 
 
 /// A `nudge` for loops that answer through [`reply_schema`].
 pub const NUDGE: &str = "(system) Plain text is not a turn's end: answer the user with reply, keep working with the other tools, and call done when finished.";
+
+/// Asks for a progress report (see [`LoopConfig::report_every`]).
+pub const REPORT: &str = "(system) Report progress now with reply: what you found, where things stand, what you will do next. Then go on; do not wait for an answer.";
 
 /// Sent once per turn after a reply with neither text nor a tool call.
 pub const EMPTY_REPLY: &str = "(system) Your last reply was empty. Answer the user, or call a tool.";
@@ -242,23 +266,45 @@ pub async fn run<C: Send, H: Hooks>(
     // whether the model has said anything to the user this turn (text, or a `reply` call)
     let mut answered = false;
     let mut silent_done_noted = false;
+    let can_report = cfg.report_every > 0 && tools.get("reply").is_some();
+    let reply_only: Vec<Value> = schemas.iter().filter(|s| s["function"]["name"] == "reply").cloned().collect();
+    // a report was asked for and has not come
+    let mut asked = false;
+    let mut stalled = 0usize;
+    // where the latest reply sits in `msgs`, and how far the calls before a reply are folded away
+    let mut last_reply: usize = 0;
+    let mut fold_to: usize = 0;
     for step in 0..cfg.max_steps {
+        hooks.on_round(msgs);
         if let Some(late) = hooks.late().await {
+            stalled = 0;
             push_late(msgs, &late, hooks.late_images());
             // something new came in: the same call (such as a wait) makes sense again
             (last_call, streak) = (None, 0);
         }
+        let mut report_now = can_report && out.quiet >= cfg.report_every;
         if let Some(budget) = cfg.context_budget {
-            let est = match counted {
+            let estimate = |msgs: &[Message], counted: Option<(usize, usize)>, fold_to: usize| match counted {
                 Some((n, t)) if n <= msgs.len() => t + approx_tokens(&msgs[n..]),
+                _ if fold_to > 0 => approx_tokens(&fold(msgs, fold_to)) + schema_tokens,
                 _ => approx_tokens(msgs) + schema_tokens,
             };
-            if est > budget {
+            if estimate(msgs, counted, fold_to) > budget {
                 let k = mask_observations(msgs, cfg.keep_recent);
                 if k > 0 {
-                    tracing::debug!(est, budget, masked = k, "masked old observations");
+                    tracing::debug!(budget, masked = k, "masked old observations");
                     out.masked += k;
                     counted = None;
+                }
+                // masking keeps every call: in a long turn, drop those a report already covers
+                if can_report && estimate(msgs, counted, fold_to) > budget {
+                    if last_reply > fold_to {
+                        fold_to = last_reply;
+                        counted = None;
+                        tracing::debug!(budget, "folded calls before the last report");
+                    } else {
+                        report_now |= out.quiet > 0;
+                    }
                 }
             }
         }
@@ -266,9 +312,17 @@ pub async fn run<C: Send, H: Hooks>(
         if cfg.coach && cfg.max_steps >= 4 && left == 2 {
             push_note(msgs, steps_left_note(cfg, left));
         }
+        let offered = if asked { &reply_only } else { &schemas };
+        let requested = report_now || asked;
+        if report_now && !asked {
+            asked = true;
+            push_note(msgs, REPORT.into());
+            hooks.on_report(out.steps + 1);
+        }
         let mut reply = {
+            let view = (fold_to > 0).then(|| fold(msgs, fold_to));
             let mut cb = |d: Delta<'_>| hooks.on_delta(d);
-            llm.chat(msgs, &schemas, &mut cb).await?
+            llm.chat(view.as_deref().unwrap_or(msgs), offered, &mut cb).await?
         };
         out.steps += 1;
         if let Some(u) = &reply.usage {
@@ -307,8 +361,24 @@ pub async fn run<C: Send, H: Hooks>(
         let has_text = !reply.message.text().trim().is_empty();
         answered |= has_text;
         let empty = calls.is_empty() && !has_text;
+        let replied = calls
+            .iter()
+            .zip(&parsed)
+            .any(|(c, a)| c.function.name == "reply" && a.as_ref().is_ok_and(|a| opt_str(a, "text").is_some()));
+        if replied {
+            last_reply = msgs.len();
+            asked = false;
+            out.quiet = 0;
+        } else {
+            out.quiet += 1;
+        }
         msgs.push(reply.message);
         if calls.is_empty() {
+            stalled += 1;
+            if cfg.stall_rounds > 0 && stalled >= cfg.stall_rounds && cfg.nudge.is_some() {
+                out.end = EndReason::Stalled;
+                return Ok(out);
+            }
             if cfg.coach && empty && !empty_noted {
                 empty_noted = true;
                 msgs.push(Message::new("user", EMPTY_REPLY));
@@ -330,6 +400,7 @@ pub async fn run<C: Send, H: Hooks>(
             return Ok(out);
         }
         let mut ended = false;
+        let mut ran = false;
         let mut late: Option<String> = None;
         let mut images: Vec<(String, Vec<Part>)> = Vec::new();
         for (c, args) in calls.iter().zip(parsed) {
@@ -341,9 +412,7 @@ pub async fn run<C: Send, H: Hooks>(
                 last_call = Some(key);
                 streak = 1;
             }
-            if c.function.name == "reply" && args.as_ref().is_ok_and(|a| opt_str(a, "text").is_some()) {
-                answered = true;
-            }
+            answered |= replied;
             let (value, imgs) = if own_done && c.function.name == "done" {
                 out.summary = args.as_ref().ok().and_then(|a| opt_str(a, "summary")).map(String::from);
                 hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
@@ -373,7 +442,8 @@ pub async fn run<C: Send, H: Hooks>(
                 );
                 (json!({"error": why}), Vec::new())
             } else {
-                let o = dispatch(tools, ctx, hooks, c, args, &known).await;
+                let (o, did) = dispatch(tools, ctx, hooks, c, args, &known).await;
+                ran |= did && c.function.name != "reply";
                 ended |= o.end;
                 (o.value, o.images)
             };
@@ -393,12 +463,21 @@ pub async fn run<C: Send, H: Hooks>(
             }
             msgs.push(Message::with_parts("user", parts));
         }
+        if ran || late.is_some() {
+            stalled = 0;
+        } else if !requested {
+            stalled += 1;
+        }
         if let Some(late) = late {
             push_late(msgs, &late, hooks.late_images());
             (last_call, streak) = (None, 0);
         }
         if ended {
             out.end = EndReason::Done;
+            return Ok(out);
+        }
+        if cfg.stall_rounds > 0 && stalled >= cfg.stall_rounds {
+            out.end = EndReason::Stalled;
             return Ok(out);
         }
     }
@@ -438,8 +517,9 @@ fn repair_reply(m: &mut Message, known: &[String]) -> usize {
 }
 
 /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
-async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mut H, c: &ToolCall, args: Result<Value, String>, known: &[String]) -> Output {
-    let err = |e: String| Output::from(json!({"error": e}));
+/// The bool says whether the tool ran (its own error counts as running).
+async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mut H, c: &ToolCall, args: Result<Value, String>, known: &[String]) -> (Output, bool) {
+    let err = |e: String| (Output::from(json!({"error": e})), false);
     let Some(tool) = tools.get(&c.function.name) else {
         return err(format!("unknown tool: {}; the tools are: {}", c.function.name, known.join(", ")));
     };
@@ -459,8 +539,8 @@ async fn dispatch<C: Send, H: Hooks>(tools: &Toolbox<C>, ctx: &mut C, hooks: &mu
         return err(DECLINED.into());
     }
     match tool.call(ctx, args).await {
-        Ok(o) => o,
-        Err(e) => err(e.to_string()),
+        Ok(o) => (o, true),
+        Err(e) => (err(e.to_string()).0, true),
     }
 }
 
@@ -846,5 +926,51 @@ mod tests {
         assert_eq!(msgs[3].text(), format!("{LATE_RESULTS}\nshot"));
         assert!(matches!(&msgs[4].content, Some(Content::Parts(p)) if p.len() == 2) && msgs[4].text() == "[images returned by late results]");
         assert!(msgs[6].text().contains(SILENT_DONE), "{}", msgs[6].text());
+    }
+
+    struct Say;
+    #[async_trait]
+    impl Tool<Vec<String>> for Say {
+        fn schema(&self) -> Value {
+            reply_schema()
+        }
+        async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
+            Ok(json!({"ok": true}).into())
+        }
+    }
+
+    #[derive(Default)]
+    struct Reports(Vec<usize>);
+    #[async_trait]
+    impl Hooks for Reports {
+        fn on_report(&mut self, step: usize) {
+            self.0.push(step);
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_for_a_report_then_offers_only_reply() {
+        let add = |i: usize| reply(vec![call("add", json!({"note": i.to_string()}))]);
+        let llm = ScriptedLlm::new(vec![add(1), add(2), add(3), add(4), reply(vec![call("reply", json!({"text": "half way"}))]), add(5), reply(vec![call("done", json!({"summary": "ok"}))])]);
+        let mut t = tools();
+        t.add(Say);
+        let cfg = LoopConfig { max_steps: usize::MAX, report_every: 3, stall_rounds: 3, coach: false, ..Default::default() };
+        let (mut msgs, mut ctx, mut h) = (vec![Message::new("user", "go")], Vec::new(), Reports::default());
+        let o = run(&llm, &mut msgs, &t, &mut ctx, &mut h, &cfg).await.unwrap();
+        assert_eq!((o.end, o.steps, o.quiet), (EndReason::Done, 7, 2));
+        assert_eq!(h.0, vec![4], "asked once, at the fourth round");
+        let offered: Vec<Vec<String>> = llm.seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+        assert_eq!(offered[3].len(), offered[0].len(), "the asking round still offers everything");
+        assert_eq!(offered[4], vec!["reply".to_string()], "ignored: only reply next");
+        assert_eq!(offered[5], offered[0]);
+    }
+
+    #[tokio::test]
+    async fn rounds_without_a_tool_run_stall() {
+        let bad = || reply(vec![call("nope", json!({}))]);
+        let llm = ScriptedLlm::new(vec![reply(vec![call("add", json!({"note": "a"}))]), bad(), text("hm"), bad(), bad()]);
+        let cfg = LoopConfig { max_steps: usize::MAX, stall_rounds: 3, nudge: Some(NUDGE.into()), coach: false, ..Default::default() };
+        let o = run(&llm, &mut vec![], &tools(), &mut Vec::new(), &mut NoHooks, &cfg).await.unwrap();
+        assert_eq!((o.end, o.steps), (EndReason::Stalled, 4));
     }
 }
