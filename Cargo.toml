@@ -10,6 +10,7 @@ repository = "https://github.com/SeitaHigashi/gotoku"
 default = []
 web = []
 memory = ["dep:rusqlite"]
+voice = ["reqwest/multipart", "tokio/macros"]
 
 [dependencies]
 anyhow = "1"
@@ -23,7 +24,7 @@ tokio = { version = "1", features = ["net", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "test-util"] }
 
 # Needless clones; run `cargo clippy --all-targets --all-features`.
 [lints.clippy]
