@@ -53,6 +53,40 @@ pub fn approx_tokens(msgs: &[Message]) -> usize {
         .sum()
 }
 
+/// The conversation as sent once a long turn is too big even with old results masked: before `upto`,
+/// only the user's words and the `reply` calls (with their results) stay; from `upto` on, everything.
+pub fn fold(msgs: &[Message], upto: usize) -> Vec<Message> {
+    let mut kept = Vec::new();
+    let mut replies: Vec<&str> = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
+        if i >= upto || m.role == "system" {
+            kept.push(m.clone());
+            continue;
+        }
+        match m.role.as_str() {
+            "user" => {
+                let t = m.text();
+                if !(t.starts_with("(system)") || t.starts_with(TOOL_IMAGES) || t.starts_with(LATE_RESULTS)) {
+                    kept.push(m.clone());
+                }
+            }
+            "assistant" => {
+                let calls: Vec<_> = m.tool_calls.iter().flatten().filter(|c| c.function.name == "reply").collect();
+                replies = calls.iter().map(|c| c.id.as_str()).collect();
+                if !calls.is_empty() {
+                    let mut a = m.clone();
+                    a.tool_calls = Some(calls.into_iter().cloned().collect());
+                    a.content = None;
+                    kept.push(a);
+                }
+            }
+            "tool" if m.tool_call_id.as_deref().is_some_and(|id| replies.contains(&id)) => kept.push(m.clone()),
+            _ => {}
+        }
+    }
+    kept
+}
+
 const ELIDED: &str = "[elided]";
 
 /// How the loop starts the user message that carries late results (see [`crate::agent::Hooks::late`]).
@@ -114,6 +148,28 @@ mod tests {
     use super::*;
     use crate::testing::{call, reply};
     use serde_json::json;
+
+    #[test]
+    fn fold_keeps_words_and_replies_before_the_point() {
+        let mut both = vec![call("look", json!({})), call("reply", json!({"text": "so far"}))];
+        both[0].id = "a".into();
+        both[1].id = "b".into();
+        let msgs = vec![
+            Message::new("system", "s"),
+            Message::new("user", "go"),
+            reply(both),
+            Message::tool_result("a", "long".into()),
+            Message::tool_result("b", "ok".into()),
+            Message::new("user", "(system) note"),
+            Message::new("user", format!("{LATE_RESULTS}\nx")),
+            Message::new("user", "tail"),
+        ];
+        let f = fold(&msgs, 7);
+        let roles: Vec<&str> = f.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+        assert_eq!(f[2].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(f[3].text(), "ok");
+    }
 
     #[test]
     fn clip_keeps_head_and_tail() {
