@@ -11,6 +11,7 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 | `agent` | the loop: LLM ↔ tools until no tool call, `done`, or `max_steps` (15); approval hook; an end guard; results that arrive after their call (`Hooks::late`, `late_at_end`: the turn waits for them; `late_images` for their images); repair, schema checks with the expected shape in the error, a repeat-call block, result clipping, observation masking past a token budget, and short `(system)` notes (rounds left, empty reply); `done` before any answer is refused once (`require_answer`); for long turns, `report_every` asks for a progress report through `reply`, `stall_rounds` ends a turn in which no tool runs, and past the context budget the calls before the last report are folded away; tool images go to the model in a `user` message. With `nudge` set, plain text no longer ends the turn and the model talks through a `reply` tool (`reply_schema`), streamed via `Delta::ToolArgs` + `text::partial_json_str` |
 | `repair` | bounded repair of malformed tool calls (fenced or prose-wrapped arguments, trailing commas, near-miss names, `<tool_call>` blocks written as text), counted in `Outcome::repairs` |
 | `context` | `clip` for long tool results (head + tail) and `mask_observations` to replace old tool output and tool images with short notes |
+| `code` | code mode (`LoopConfig::code`): the model gets `run_code` and calls the other tools as functions in an embedded QuickJS (needs a C compiler); tools listed in `CodeMode::direct` stay direct |
 | `web` | `web_search` (passages of the matching pages from Brave LLM Context, only with a key; another service implements `SearchService`) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
 | `memory` | SQLite memories in named scopes (500 chars each, 200 per scope) and the four memory tools |
 | `voice` | a spoken conversation on the same loop: `Voice::hear` takes words at any time (before the reply starts they restart the round, during a tool they join after its result), and the reply comes out sentence by sentence while it streams |
@@ -33,7 +34,7 @@ Rules carried over from kiki: guard in code, not in the prompt; tool errors go b
 gotoku = { git = "https://github.com/SeitaHigashi/gotoku", features = ["web"] }
 ```
 
-Features, all off by default: `web`, `memory` (pulls in bundled SQLite; an app with its own `rusqlite`
+Features, all off by default: `code`, `web`, `memory` (pulls in bundled SQLite; an app with its own `rusqlite`
 needs the same version, or leaves `memory` off), `voice` (the `voice` and `speech` modules; no audio device,
 codec or chat service, which stay in the app).
 
