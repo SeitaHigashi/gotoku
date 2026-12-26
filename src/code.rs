@@ -411,7 +411,7 @@ pub(crate) fn unknown_arg(schema: &Value, args: &Value) -> Option<String> {
 }
 
 /// Keeps the result within [`MAX_OUTPUT`] chars so one run cannot flood the context.
-fn cap(v: Value) -> Value {
+pub fn cap(v: Value) -> Value {
     let s = v.to_string();
     if s.chars().count() <= MAX_OUTPUT {
         return v;
