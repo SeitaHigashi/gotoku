@@ -138,6 +138,12 @@ pub fn listing(defs: &[Value], budget: usize) -> (String, Vec<String>) {
     (lines.join("\n"), names)
 }
 
+/// What `tools.search()` shows of a definition; `title` and `keywords` only rank it.
+fn found(def: &Value) -> Value {
+    let shown = ["name", "description", "inputSchema", "needsApproval"];
+    Value::Object(shown.iter().filter_map(|&k| Some((k.to_string(), def.get(k)?.clone()))).collect())
+}
+
 /// Builds `name = (a) => __tool("name", a)` for every tool, nesting by dots.
 ///
 /// What a tool function returns is a Proxy around its Promise: `await`, `.then` and `Promise.all` work as
@@ -174,6 +180,7 @@ function __tool(name, args) {
 function __settle(n, json) {
   const c = __calls[n - 1], r = JSON.parse(json);
   c.open = false;
+  if (r && r.__value !== undefined) return c.ok(r.__value);   // a value that only looks like an error
   if (r && r.error !== undefined) { const e = new Error(c.name + ": " + r.error); e.stack = c.at; return c.no(e); }
   c.ok(r);
 }
@@ -231,7 +238,8 @@ globalThis.tools = { list: () => JSON.parse(__list()), search: (q) => JSON.parse
 
 /// Runs the program on this (blocking) thread until it returned and every Promise it returned has settled.
 /// `defs` are `{name, description, inputSchema}`. Each tool call arrives on `tx` as [`Msg::Call`]; answer it
-/// on `settled` with its number and the result's JSON (an object with `error` rejects the Promise).
+/// on `settled` with its number and the result's JSON. An object with `error` rejects the Promise; send
+/// `{"__value": v}` to resolve with a `v` that has such a key.
 pub fn execute(code: &str, defs: &[Value], tx: &mpsc::UnboundedSender<Msg>, settled: &smpsc::Receiver<(usize, String)>) {
     if let Err(e) = run_js(code, defs, tx, settled) {
         let _ = tx.send(Msg::Out(json!({"ev": "throw", "error": e})));
@@ -271,7 +279,7 @@ fn run_js(code: &str, defs: &[Value], tx: &mpsc::UnboundedSender<Msg>, settled: 
         g.set(
             "__search",
             Function::new(ctx.clone(), move |q: String| -> String {
-                let hits: Vec<Value> = toolsearch::search(&all, &q, FOUND).into_iter().map(|i| all[i].clone()).collect();
+                let hits: Vec<Value> = toolsearch::search(&all, &q, FOUND).into_iter().map(|i| found(&all[i])).collect();
                 Value::from(hits).to_string()
             })?,
         )?;
