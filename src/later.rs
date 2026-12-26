@@ -224,13 +224,18 @@ impl Table {
         self.bump();
     }
 
-    /// Aborts the running unit of this row.
-    pub fn stop(&self, call: &str, why: &'static str) {
-        // the abort ends the task, and its finish() tells the observer and the model
-        for u in self.lock().units.values_mut().filter(|u| u.call.as_deref() == Some(call) && u.phase == Phase::Running && u.result.is_none()) {
-            if let Some(a) = &u.abort {
-                u.cancel = Some(why);
-                a.abort();
+    /// Aborts the running unit of a row. Holds no strong reference, so the app's own event source
+    /// (which the [`Observer`] may hold) can keep it without a cycle.
+    pub fn stopper(&self) -> impl Fn(&str, &'static str) + Send + Sync {
+        let state = Arc::downgrade(&self.state);
+        move |call, why| {
+            let Some(state) = state.upgrade() else { return };
+            // the abort ends the task, and its finish() tells the observer and the model
+            for u in state.lock().unwrap().units.values_mut().filter(|u| u.call.as_deref() == Some(call) && u.phase == Phase::Running && u.result.is_none()) {
+                if let Some(a) = &u.abort {
+                    u.cancel = Some(why);
+                    a.abort();
+                }
             }
         }
     }
