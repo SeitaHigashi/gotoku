@@ -13,6 +13,8 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 | `context` | `clip` for long tool results (head + tail) and `mask_observations` to replace old tool output and tool images with short notes |
 | `web` | `web_search` (passages of the matching pages from Brave LLM Context, only with a key; another service implements `SearchService`) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
 | `memory` | SQLite memories in named scopes (500 chars each, 200 per scope) and the four memory tools |
+| `voice` | a spoken conversation on the same loop: `Voice::hear` takes words at any time (before the reply starts they restart the round, during a tool they join after its result), and the reply comes out sentence by sentence while it streams |
+| `speech` | OpenAI-compatible `/audio/transcriptions` and `/audio/speech`, with the PCM streamed as it arrives |
 | `testing` | `ScriptedLlm` for unit tests and dry runs without a model |
 
 Built for small models (local LLMs on an ~8 GB GPU, free cloud tiers): every guard in `LoopConfig` is on
@@ -32,7 +34,8 @@ gotoku = { git = "https://github.com/SeitaHigashi/gotoku", features = ["web"] }
 ```
 
 Features, all off by default: `web`, `memory` (pulls in bundled SQLite; an app with its own `rusqlite`
-needs the same version, or leaves `memory` off).
+needs the same version, or leaves `memory` off), `voice` (the `voice` and `speech` modules; no audio device,
+codec or chat service, which stay in the app).
 
 What goes in gotoku: parts that mean the same in an app that knows nothing of Discord or a desktop panel.
 Everything else is a tool the app registers. An app that answers through its own tools, or that nobody

@@ -11,6 +11,8 @@
 //! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
 //! - [`toolsearch`]: keyword search over tool definitions, to show a small model only the tools it needs
+//! - [`voice`]: a spoken conversation: words that arrive while the model thinks, replies cut into sentences to read out
+//! - [`speech`]: OpenAI-compatible `/audio/transcriptions` and `/audio/speech` (streamed PCM)
 //! - [`testing`]: a scripted LLM for unit tests without a model
 
 pub mod agent;
@@ -19,10 +21,14 @@ pub mod llm;
 #[cfg(feature = "memory")]
 pub mod memory;
 pub mod repair;
+#[cfg(feature = "voice")]
+pub mod speech;
 pub mod testing;
 pub mod text;
 pub mod tool;
 pub mod toolsearch;
+#[cfg(feature = "voice")]
+pub mod voice;
 #[cfg(feature = "web")]
 pub mod web;
 
