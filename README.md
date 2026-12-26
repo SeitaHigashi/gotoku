@@ -12,6 +12,7 @@ on OpenAI-compatible LLMs (llama.cpp / llama-swap first), used by
 | `repair` | bounded repair of malformed tool calls (fenced or prose-wrapped arguments, trailing commas, near-miss names, `<tool_call>` blocks written as text), counted in `Outcome::repairs` |
 | `context` | `clip` for long tool results (head + tail) and `mask_observations` to replace old tool output and tool images with short notes |
 | `code` | code mode (`LoopConfig::code`): the model gets `run_code` and calls the other tools as functions in an embedded QuickJS (needs a C compiler); tools listed in `CodeMode::direct` stay direct |
+| `later` | (feature `code`) work that outlives its round: `later::run_program` answers after about 5 s with a status and an id, the program goes on, and `later::Table::take_late` hands its value over (`Hooks::late`); the app supplies each call (`later::Host`) |
 | `web` | `web_search` (passages of the matching pages from Brave LLM Context, only with a key; another service implements `SearchService`) and `web_fetch` (public addresses only, pinned against DNS rebinding, no auto-redirects) |
 | `memory` | SQLite memories in named scopes (500 chars each, 200 per scope) and the four memory tools |
 | `voice` | a spoken conversation on the same loop: `Voice::hear` takes words at any time (before the reply starts they restart the round, during a tool they join after its result), and the reply comes out sentence by sentence while it streams |

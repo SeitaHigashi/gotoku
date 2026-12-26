@@ -8,6 +8,7 @@
 //! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard, repeat block, notes)
 //! - [`repair`]: bounded repair of malformed tool calls from small models
 //! - [`code`]: code mode: tools as functions in an embedded JavaScript, behind one `run_code` tool
+//! - [`later`]: a program that takes long answers with a status and hands its result over later
 //! - [`context`]: clipping tool results and masking old observations to fit a token budget
 //! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
@@ -20,6 +21,8 @@ pub mod agent;
 #[cfg(feature = "code")]
 pub mod code;
 pub mod context;
+#[cfg(feature = "code")]
+pub mod later;
 pub mod llm;
 #[cfg(feature = "memory")]
 pub mod memory;
