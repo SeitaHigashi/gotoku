@@ -157,6 +157,16 @@ pub trait Hooks: Send {
     fn late_images(&mut self) -> Vec<Part> {
         Vec::new()
     }
+    /// Whether the user sent something while the turn ran that [`Hooks::follow_ups`] has not handed over.
+    /// The turn does not end while this is true.
+    fn follow_up_pending(&self) -> bool {
+        false
+    }
+    /// What the user sent while the turn ran, asked before each round; each one is handed over once.
+    /// They are added as they are, and the model owes a new answer.
+    async fn follow_ups(&mut self) -> Vec<Message> {
+        Vec::new()
+    }
 }
 
 /// A [`Hooks`] that watches nothing and approves nothing.
@@ -302,6 +312,14 @@ pub async fn run<C: Send, H: Hooks>(
             // something new came in: the same call (such as a wait) makes sense again
             (last_call, streak) = (None, 0);
         }
+        let follow = hooks.follow_ups().await;
+        if !follow.is_empty() {
+            msgs.extend(follow);
+            (stalled, answered, silent_done_noted) = (0, false, false);
+            (last_call, streak) = (None, 0);
+        }
+        // a follow-up keeps the turn going, as long as a round is left to answer it
+        let more = step + 1 < cfg.max_steps;
         let mut report_now = can_report && out.quiet >= cfg.report_every;
         if let Some(budget) = cfg.context_budget {
             let estimate = |msgs: &[Message], counted: Option<(usize, usize)>, fold_to: usize| match counted {
@@ -394,6 +412,9 @@ pub async fn run<C: Send, H: Hooks>(
         }
         msgs.push(reply.message);
         if calls.is_empty() {
+            if more && hooks.follow_up_pending() {
+                continue;
+            }
             stalled += 1;
             if cfg.stall_rounds > 0 && stalled >= cfg.stall_rounds && cfg.nudge.is_some() {
                 out.end = EndReason::Stalled;
@@ -414,6 +435,10 @@ pub async fn run<C: Send, H: Hooks>(
             }
             if let Some(why) = hooks.refuse_end() {
                 msgs.push(Message::new("user", why));
+                continue;
+            }
+            // `late_at_end` may have returned because of one
+            if more && hooks.follow_up_pending() {
                 continue;
             }
             out.end = EndReason::NoToolCall;
@@ -503,6 +528,9 @@ pub async fn run<C: Send, H: Hooks>(
         if let Some(late) = late {
             push_late(msgs, &late, hooks.late_images());
             (last_call, streak) = (None, 0);
+        }
+        if more && hooks.follow_up_pending() {
+            continue;
         }
         if ended {
             out.end = EndReason::Done;
@@ -1030,6 +1058,39 @@ mod tests {
         async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
             Ok(json!({"ok": true}).into())
         }
+    }
+
+    /// One follow-up, sent while the first round runs.
+    #[derive(Default)]
+    struct Follow(Option<&'static str>, usize);
+    #[async_trait]
+    impl Hooks for Follow {
+        fn follow_up_pending(&self) -> bool {
+            self.0.is_some()
+        }
+        async fn follow_ups(&mut self) -> Vec<Message> {
+            self.1 += 1;
+            if self.1 == 1 {
+                return Vec::new();
+            }
+            self.0.take().map(|t| Message::new("user", t)).into_iter().collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_is_answered_before_the_turn_ends() {
+        let say = |t: &str| reply(vec![call("reply", json!({"text": t}))]);
+        let done = || reply(vec![call("done", json!({"summary": "x"}))]);
+        // done comes with the follow-up still waiting, and again right after it: that needs a new answer
+        let llm = ScriptedLlm::new(vec![reply(vec![call("reply", json!({"text": "a"})), call("done", json!({"summary": "x"}))]), done(), say("b"), done()]);
+        let mut t = tools();
+        t.add(Say);
+        let mut msgs = vec![Message::new("user", "go")];
+        let cfg = LoopConfig { nudge: Some(NUDGE.into()), coach: false, ..Default::default() };
+        let out = run(&llm, &mut msgs, &t, &mut Vec::new(), &mut Follow(Some("also this"), 0), &cfg).await.unwrap();
+        assert_eq!((out.end, out.steps), (EndReason::Done, 4));
+        assert_eq!(llm.seen.lock().unwrap()[1].0.last().unwrap().text(), "also this");
+        assert!(msgs.iter().any(|m| m.text().contains(SILENT_DONE)));
     }
 
     #[derive(Default)]
