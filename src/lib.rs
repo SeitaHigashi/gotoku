@@ -7,6 +7,7 @@
 //! - [`tool`]: the [`tool::Tool`] trait, schema helpers and argument parsing
 //! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard, repeat block, notes)
 //! - [`repair`]: bounded repair of malformed tool calls from small models
+//! - [`code`]: code mode: tools as functions in an embedded JavaScript, behind one `run_code` tool
 //! - [`context`]: clipping tool results and masking old observations to fit a token budget
 //! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
@@ -16,6 +17,8 @@
 //! - [`testing`]: a scripted LLM for unit tests without a model
 
 pub mod agent;
+#[cfg(feature = "code")]
+pub mod code;
 pub mod context;
 pub mod llm;
 #[cfg(feature = "memory")]

@@ -33,6 +33,10 @@ pub struct LoopConfig {
     /// This many rounds in a row in which no tool ran (other than `reply`) end the turn
     /// ([`EndReason::Stalled`]): plain text, refused or broken calls, repeats. 0: never.
     pub stall_rounds: usize,
+    /// Code mode: `Some` offers `run_code` in place of the tools not listed in
+    /// [`crate::code::CodeMode::direct`]; the program calls them as functions. `None`: off.
+    #[cfg(feature = "code")]
+    pub code: Option<crate::code::CodeMode>,
     /// Offer a `done` tool that ends the turn. An app's own `done` in the [`Toolbox`] takes its place
     /// (it ends the turn with [`Output::end`]).
     pub done_tool: bool,
@@ -68,6 +72,8 @@ impl Default for LoopConfig {
             max_steps: 15,
             report_every: 0,
             stall_rounds: 0,
+            #[cfg(feature = "code")]
+            code: None,
             done_tool: true,
             nudge: None,
             max_repeats: 2,
@@ -256,6 +262,19 @@ pub async fn run<C: Send, H: Hooks>(
         schemas.push(done_schema());
     }
     let known: Vec<String> = schemas.iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect();
+    // hidden tools stay in `known`, so a direct call to one still runs instead of being renamed
+    #[cfg(feature = "code")]
+    let code_defs = cfg.code.as_ref().map(|mode| {
+        use crate::code;
+        let name = |s: &Value| s["function"]["name"].as_str().unwrap_or_default().to_string();
+        let (direct, hidden): (Vec<Value>, Vec<Value>) = std::mem::take(&mut schemas).into_iter().partition(|s| mode.is_direct(&name(s)));
+        let defs: Vec<Value> = hidden.iter().map(code::def).collect();
+        schemas = direct;
+        schemas.insert(0, code::schema(&defs, mode.listing_tokens));
+        defs
+    });
+    #[cfg(feature = "code")]
+    let known: Vec<String> = known.into_iter().chain(code_defs.is_some().then(|| crate::code::RUN_CODE.to_string())).collect();
     let schema_tokens = serde_json::to_string(&schemas).map_or(0, |s| s.len() / 3);
     let mut out = Outcome::default();
     // (messages already counted, tokens they took) from the server's last usage report
@@ -266,8 +285,9 @@ pub async fn run<C: Send, H: Hooks>(
     // whether the model has said anything to the user this turn (text, or a `reply` call)
     let mut answered = false;
     let mut silent_done_noted = false;
-    let can_report = cfg.report_every > 0 && tools.get("reply").is_some();
     let reply_only: Vec<Value> = schemas.iter().filter(|s| s["function"]["name"] == "reply").cloned().collect();
+    // in code mode `reply` has to stay a direct tool
+    let can_report = cfg.report_every > 0 && !reply_only.is_empty();
     // a report was asked for and has not come
     let mut asked = false;
     let mut stalled = 0usize;
@@ -442,7 +462,19 @@ pub async fn run<C: Send, H: Hooks>(
                 );
                 (json!({"error": why}), Vec::new())
             } else {
-                let (o, did) = dispatch(tools, ctx, hooks, c, args, &known).await;
+                #[cfg(feature = "code")]
+                let program = code_defs.as_ref().filter(|_| c.function.name == crate::code::RUN_CODE);
+                #[cfg(not(feature = "code"))]
+                let program: Option<&Vec<Value>> = None;
+                let (o, did) = match program {
+                    #[cfg(feature = "code")]
+                    Some(defs) => {
+                        let (o, did, said) = run_code(defs, tools, ctx, hooks, c, args, &known, &mut out).await;
+                        answered |= said;
+                        (o, did)
+                    }
+                    _ => dispatch(tools, ctx, hooks, c, args, &known).await,
+                };
                 ran |= did && c.function.name != "reply";
                 ended |= o.end;
                 (o.value, o.images)
@@ -514,6 +546,67 @@ fn repair_reply(m: &mut Message, known: &[String]) -> usize {
         }
     }
     n
+}
+
+/// Runs a `run_code` call: each call the program makes goes through [`dispatch`] like a direct one.
+/// Returns the output, whether any tool ran, and whether the program called `reply`.
+#[cfg(feature = "code")]
+#[allow(clippy::too_many_arguments, reason = "the loop's state, passed on to dispatch")]
+async fn run_code<C: Send, H: Hooks>(
+    defs: &[Value],
+    tools: &Toolbox<C>,
+    ctx: &mut C,
+    hooks: &mut H,
+    c: &ToolCall,
+    args: Result<Value, String>,
+    known: &[String],
+    out: &mut Outcome,
+) -> (Output, bool, bool) {
+    use crate::code::{self, unknown_arg, MAX_CALLS};
+    hooks.on_tool_start(c, args.as_ref().unwrap_or(&json!({})));
+    let code = match args.as_ref().map(|a| opt_str(a, "code")) {
+        Ok(Some(code)) => code.to_string(),
+        Ok(None) => return (Output::from(json!({"error": "missing required argument \"code\""})), false, false),
+        Err(e) => return (Output::from(json!({"error": e})), false, false),
+    };
+    let mut run = code::Run::start(code, defs.to_vec());
+    let (mut images, mut end, mut ran, mut said) = (Vec::new(), false, false, false);
+    while let Some(call) = run.next().await {
+        let name = call.name.as_str();
+        let args = parse_args(if call.args == "null" { "" } else { &call.args }).map_err(|_| "pass one object of arguments".to_string());
+        let refused = if call.n > MAX_CALLS {
+            Some(format!("more than {MAX_CALLS} tool calls in one run_code"))
+        } else if end {
+            Some("not run: the turn has ended".into())
+        } else {
+            let schema = defs.iter().any(|d| d["name"] == name).then(|| tools.get(name)).flatten().map(|t| t.schema());
+            match (schema, &args) {
+                (None, _) => Some("no such function; use tools.search()".into()),
+                (Some(s), Ok(a)) => unknown_arg(&s, a).map(|k| format!("no argument \"{k}\"; expected arguments like {}", crate::tool::example_args(&s))),
+                _ => None,
+            }
+        };
+        let nested = ToolCall {
+            id: format!("{}.{}", c.id, call.n),
+            kind: "function".into(),
+            function: crate::llm::FunctionCall { name: call.name.clone(), arguments: call.args.clone() },
+        };
+        let o = match refused {
+            Some(why) => Output::from(json!({"error": why})),
+            None => {
+                out.calls.push((call.name.clone(), call.args.clone()));
+                said |= name == "reply";
+                let (o, did) = dispatch(tools, ctx, hooks, &nested, args, known).await;
+                ran |= did;
+                o
+            }
+        };
+        hooks.on_tool_result(&nested, &o.value, o.images.len());
+        end |= o.end;
+        images.extend(o.images);
+        run.settle(&call, o.value);
+    }
+    (Output { value: run.finish(), images, end }, ran, said)
 }
 
 /// Runs one tool call. Never fails: errors become `{"error": ...}` for the model.
@@ -972,5 +1065,69 @@ mod tests {
         let cfg = LoopConfig { max_steps: usize::MAX, stall_rounds: 3, nudge: Some(NUDGE.into()), coach: false, ..Default::default() };
         let o = run(&llm, &mut vec![], &tools(), &mut Vec::new(), &mut NoHooks, &cfg).await.unwrap();
         assert_eq!((o.end, o.steps), (EndReason::Stalled, 4));
+    }
+
+    #[cfg(feature = "code")]
+    mod code_mode {
+        use super::*;
+        use crate::code::CodeMode;
+
+        /// Ends the turn.
+        struct Stop;
+        #[async_trait]
+        impl Tool<Vec<String>> for Stop {
+            fn schema(&self) -> Value {
+                function("stop", "Stop.", json!({}), &[])
+            }
+            async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
+                Ok(Output { end: true, ..json!({"ok": true}).into() })
+            }
+        }
+
+        async fn run_one(code: &str, direct: &[&str]) -> (Value, Vec<String>, Rec, Outcome, Vec<String>) {
+            let llm = ScriptedLlm::new(vec![reply(vec![call("run_code", json!({"code": code}))]), reply(vec![call("done", json!({}))])]);
+            let mut tb = tools();
+            tb.add(Stop);
+            let cfg = LoopConfig {
+                code: Some(CodeMode { direct: direct.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
+                require_answer: false,
+                ..Default::default()
+            };
+            let (mut msgs, mut ctx, mut h) = (vec![Message::new("user", "go")], Vec::new(), Rec::default());
+            let o = run(&llm, &mut msgs, &tb, &mut ctx, &mut h, &cfg).await.unwrap();
+            let names = llm.seen.lock().unwrap()[0].1.clone();
+            (serde_json::from_str(&msgs[2].text()).unwrap(), ctx, h, o, names)
+        }
+
+        #[tokio::test]
+        async fn calls_run_as_functions_and_direct_tools_stay() {
+            let (v, ctx, h, o, names) = run_one("const r = await add({note: 'a'}); add({note: 'b'}); return [r.ok, add({note: 'c'})]", &["stop"]).await;
+            assert_eq!(names, ["run_code", "stop", "done"]);
+            assert_eq!(ctx, ["a", "b", "c"]);
+            assert_eq!(v, json!({"ok": true, "result": [true, {"ok": true}], "other_calls": [{"tool": "add", "result": {"ok": true}}]}));
+            assert_eq!(h.log.len(), 5, "three calls, run_code, done: {:?}", h.log);
+            assert_eq!(o.calls.iter().filter(|c| c.0 == "add").count(), 3);
+        }
+
+        #[tokio::test]
+        async fn errors_throw_and_report_what_ran() {
+            let (v, ctx, ..) = run_one("await add({note: 'a'}); await add({nope: 1})", &[]).await;
+            assert_eq!(ctx, ["a"]);
+            assert!(v["error"].as_str().unwrap().contains("no argument \"nope\""), "{v}");
+            assert_eq!(v["other_calls"][0]["result"], json!({"ok": true}));
+            let (v, ctx, ..) = run_one("await add({note: 1234567890123456789})", &[]).await;
+            assert!(ctx.is_empty() && v["error"].as_str().unwrap().contains("pass it as a string"), "{v}");
+            let (v, ctx, ..) = run_one("await add({note: 'a'}); )(", &[]).await;
+            assert!(ctx.is_empty() && v["error"].is_string(), "a syntax error runs nothing: {v}");
+        }
+
+        #[tokio::test]
+        async fn approval_images_and_end_work_from_code() {
+            let (v, ctx, h, ..) = run_one("await risky({})", &[]).await;
+            assert!(ctx.is_empty() && h.log.contains(&"approve? risky".to_string()), "{v} {:?}", h.log);
+            let (v, ctx, _, o, _) = run_one("await stop({}); await add({note: 'late'})", &[]).await;
+            assert_eq!((o.end, o.steps), (EndReason::Done, 1));
+            assert!(ctx.is_empty() && v["error"].as_str().unwrap().contains("the turn has ended"), "{v}");
+        }
     }
 }
