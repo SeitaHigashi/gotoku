@@ -34,7 +34,7 @@ pub const READS: usize = 4;
 pub const NOTE_WAITING: &str = "waiting = the user has not approved it yet: it has NOT run. The result comes later by itself. Go on with work that does not depend on it; do not call it again, and do not say it is done.";
 pub const NOTE_RUNNING: &str = "running = it started and has not finished. The result comes later by itself. Go on with work that does not depend on it; do not call it again, and do not say it is done.";
 pub const TURN_STOPPED: &str = "the user stopped the turn";
-const CANCELLED: &str = "cancelled: the program failed before this call started";
+pub const CANCELLED: &str = "cancelled: the program failed before this call started";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
