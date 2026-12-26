@@ -343,7 +343,8 @@ impl Table {
     }
 }
 
-/// The work of one call, given its unit's key.
+/// The work of one call, given its unit's key. It marks the unit [`Phase::Running`] when it starts (after
+/// any approval): until then the model is told the call is waiting.
 pub type Job = Box<dyn FnOnce(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send>;
 
 /// What a program's call turns into.
@@ -719,14 +720,16 @@ mod tests {
     use super::*;
 
     /// `sleep({ms})` takes that long and returns it.
-    struct Sleeper;
+    struct Sleeper(Table);
 
     #[async_trait]
     impl Host for Sleeper {
         async fn prepare(&mut self, _: usize, _: &str, args: &Value) -> Result<Prepared, String> {
             let ms = args["ms"].as_u64().unwrap_or(0);
-            let job: Job = Box::new(move |_| {
+            let t = self.0.clone();
+            let job: Job = Box::new(move |key| {
                 Box::pin(async move {
+                    t.phase(key, Phase::Running).await;
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     json!({"slept": ms})
                 })
@@ -737,7 +740,7 @@ mod tests {
 
     async fn run(table: &Table, code: &str) -> Value {
         let defs = vec![json!({"name": "sleep", "inputSchema": {}})];
-        run_program(table, code.into(), defs, json!({}), Sleeper).await
+        run_program(table, code.into(), defs, json!({}), Sleeper(table.clone())).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -752,7 +755,7 @@ mod tests {
         let late: Value = serde_json::from_str(&t.take_late().unwrap()).unwrap();
         assert_eq!(late, json!({"id": "w1", "tool": "run_code", "result": {"ok": true, "result": 600}}));
         let v = run(&t, "return sleep({ms: 5000})").await;
-        assert_eq!(v["result"]["status"], "running", "{v}");
+        assert_eq!((v["status"].as_str(), v["calls"][0]["status"].as_str()), (Some("running"), Some("running")), "{v}");
         assert!(t.stop_all().await.unwrap().contains(TURN_STOPPED));
     }
 }
