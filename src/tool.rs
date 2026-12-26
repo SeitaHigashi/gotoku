@@ -156,7 +156,7 @@ pub fn check_args(schema: &Value, args: &Value) -> std::result::Result<(), Strin
 }
 
 /// Turns numbers into strings where the schema wants a string: models often write an id as a number.
-pub(crate) fn numbers_to_strings(schema: &Value, args: &mut Value) {
+pub fn numbers_to_strings(schema: &Value, args: &mut Value) {
     for (key, spec) in schema["function"]["parameters"]["properties"].as_object().into_iter().flatten() {
         if let Some(v) = args.get_mut(key).filter(|v| v.is_number() && spec["type"] == "string") {
             *v = v.to_string().into();

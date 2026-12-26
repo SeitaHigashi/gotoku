@@ -413,7 +413,7 @@ impl Run {
 }
 
 /// An argument the definition does not declare (it would be ignored silently; the model should learn it).
-pub(crate) fn unknown_arg(schema: &Value, args: &Value) -> Option<String> {
+pub fn unknown_arg(schema: &Value, args: &Value) -> Option<String> {
     let props = schema["function"]["parameters"]["properties"].as_object()?;
     args.as_object()?.keys().find(|k| !props.contains_key(*k)).cloned()
 }
