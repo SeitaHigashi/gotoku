@@ -6,10 +6,11 @@
 //! - [`llm`]: OpenAI-compatible `/chat/completions` (hand-written wire types, streaming, images, tool calls)
 //! - [`tool`]: the [`tool::Tool`] trait, schema helpers and argument parsing
 //! - [`agent`]: the tool loop (max steps, `done`, approval, a one-time end guard, repeat block, notes)
+//! - [`node`]: one agent's model, prompt, tools and loop settings as a value
 //! - [`repair`]: bounded repair of malformed tool calls from small models
 //! - [`code`]: code mode: tools as functions in an embedded JavaScript, behind one `run_code` tool
 //! - [`later`]: a program that takes long answers with a status and hands its result over later
-//! - [`context`]: clipping tool results and masking old observations to fit a token budget
+//! - [`context`]: clipping tool results, masking old observations to fit a token budget, and summarizing old turns
 //! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
 //! - [`toolsearch`]: keyword search over tool definitions, to show a small model only the tools it needs
@@ -26,6 +27,7 @@ pub mod later;
 pub mod llm;
 #[cfg(feature = "memory")]
 pub mod memory;
+pub mod node;
 pub mod repair;
 #[cfg(feature = "voice")]
 pub mod speech;
@@ -39,5 +41,7 @@ pub mod voice;
 pub mod web;
 
 pub use agent::{run, EndReason, Hooks, LoopConfig, Outcome};
+pub use context::{compact, Compacted};
 pub use llm::{Content, Delta, Llm, Message, OpenAiLlm, Part, Reply, ToolCall, Usage};
+pub use node::Node;
 pub use tool::{Output, Tool, Toolbox};
