@@ -541,7 +541,12 @@ impl<H: Host> Program<H> {
             .filter(|k| !self.done(**k))
             .map(|k| {
                 self.table.detach(*k, Some(&id), false);
-                self.table.get(*k, |u| json!({"tool": u.tool, "args": u.args, "status": u.phase.status()}))
+                self.table.get(*k, |u| {
+                    // long arguments (text piped into a command) would fill the model's context
+                    let s = u.args.to_string();
+                    let args = if s.chars().count() > MAX_LATE { crate::context::clip(&s, MAX_LATE).into() } else { u.args.clone() };
+                    json!({"tool": u.tool, "args": args, "status": u.phase.status()})
+                })
             })
             .collect();
         v["calls"] = open.into();
