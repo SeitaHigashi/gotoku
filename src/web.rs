@@ -178,6 +178,16 @@ impl Web {
 
     /// [`Web::fetch`] that follows a redirect only to a url `may_follow` accepts; any other fails, naming the target.
     pub async fn fetch_within(&self, url: &str, may_follow: impl Fn(&Url) -> bool) -> Result<Value> {
+        self.get(url, may_follow, false).await
+    }
+
+    /// [`Web::fetch_within`] with the body as the server sent it: no HTML to text and no cut. A page over 1 MB is an
+    /// error. For hosts that pass the text on to a program instead of to the model.
+    pub async fn fetch_raw_within(&self, url: &str, may_follow: impl Fn(&Url) -> bool) -> Result<Value> {
+        self.get(url, may_follow, true).await
+    }
+
+    async fn get(&self, url: &str, may_follow: impl Fn(&Url) -> bool, whole: bool) -> Result<Value> {
         let mut url = Url::parse(url.trim()).map_err(|e| anyhow!("invalid url: {e}"))?;
         for _ in 0..=MAX_REDIRECTS {
             let addr = public_addr(&url).await?;
@@ -201,7 +211,10 @@ impl Web {
             let mut body = Vec::new();
             while let Some(chunk) = resp.chunk().await? {
                 body.extend_from_slice(&chunk);
-                if body.len() >= FETCH_BODY_BYTES {
+                if whole && body.len() > FETCH_BODY_BYTES {
+                    bail!("the page is over {} MB: too large to pass on whole", FETCH_BODY_BYTES >> 20);
+                }
+                if !whole && body.len() >= FETCH_BODY_BYTES {
                     body.truncate(FETCH_BODY_BYTES);
                     break;
                 }
@@ -211,6 +224,9 @@ impl Web {
                 bail!("not a text page: {ctype}");
             }
             let raw = String::from_utf8_lossy(&body);
+            if whole {
+                return Ok(json!({"url": url.as_str(), "text": raw}));
+            }
             let text = if ctype.contains("html") || ctype.is_empty() { html_to_text(&raw) } else { raw.into_owned() };
             return Ok(json!({"url": url.as_str(), "text": truncate(&text, FETCH_TEXT_CHARS)}));
         }
