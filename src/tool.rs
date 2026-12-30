@@ -36,6 +36,12 @@ pub trait Tool<C: Send>: Send + Sync {
         false
     }
 
+    /// Chars of a result the loop leaves whole when that is more than `LoopConfig::max_result_chars`: for a tool that
+    /// sizes its own answer. A tool that wraps another must pass this on.
+    fn result_chars(&self) -> usize {
+        0
+    }
+
     /// Runs the call. An `Err` becomes `{"error": ...}` for the model, not a failed turn.
     async fn call(&self, ctx: &mut C, args: Value) -> Result<Output>;
 

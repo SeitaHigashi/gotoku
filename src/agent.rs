@@ -506,7 +506,11 @@ pub async fn run<C: Send, H: Hooks>(
             };
             hooks.on_tool_result(c, &value, imgs.len());
             let text = value.to_string();
-            let text = if cfg.max_result_chars > 0 { clip(&text, cfg.max_result_chars) } else { text };
+            let own = tools.get(&c.function.name).map_or(0, |t| t.result_chars());
+            // the loop's own run_code is no tool in the box; `code::cap` has sized its result already
+            #[cfg(feature = "code")]
+            let own = if code_defs.is_some() && c.function.name == crate::code::RUN_CODE { crate::code::MAX_OUTPUT + 1000 } else { own };
+            let text = if cfg.max_result_chars > 0 { clip(&text, cfg.max_result_chars.max(own)) } else { text };
             msgs.push(Message::tool_result(&c.id, text));
             if !imgs.is_empty() {
                 images.push((c.function.name.clone(), imgs));
@@ -986,6 +990,30 @@ mod tests {
         assert!(results[3].contains("chars cut") && results[3].chars().count() < 1100, "{}", results[3]);
         let seen = llm.seen.lock().unwrap();
         assert!(seen.iter().all(|(m, _)| approx_tokens(m) < 1200), "every request stays near the budget");
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_sizes_its_own_result_is_not_cut() {
+        struct Sized;
+        #[async_trait]
+        impl Tool<Vec<String>> for Sized {
+            fn schema(&self) -> Value {
+                crate::tool::function("sized", "A big result.", json!({}), &[])
+            }
+            fn result_chars(&self) -> usize {
+                5000
+            }
+            async fn call(&self, _: &mut Vec<String>, _: Value) -> Result<Output> {
+                Ok(json!({"text": "x".repeat(3000)}).into())
+            }
+        }
+        let mut t = Toolbox::new();
+        t.add(Sized);
+        let llm = ScriptedLlm::new(vec![reply(vec![call("sized", json!({}))]), text("ok")]);
+        let cfg = LoopConfig { max_result_chars: 1000, ..Default::default() };
+        let mut msgs = vec![Message::new("user", "go")];
+        run(&llm, &mut msgs, &t, &mut Vec::new(), &mut NoHooks, &cfg).await.unwrap();
+        assert!(msgs.iter().any(|m| m.role == "tool" && m.text().len() > 3000 && !m.text().contains("chars cut")));
     }
 
     /// Hands out scripted late results: one list for before the rounds, one for the turn's end.

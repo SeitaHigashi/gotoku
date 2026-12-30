@@ -27,7 +27,7 @@ pub struct Limits {
 
 pub const LIMITS: Limits = Limits { ask: Duration::from_secs(3), run: Duration::from_secs(5) };
 /// Chars of one late result the model gets.
-const MAX_LATE: usize = 8000;
+const MAX_LATE: usize = 81_000;
 /// Calls of a program that only read, running at once.
 pub const READS: usize = 4;
 
