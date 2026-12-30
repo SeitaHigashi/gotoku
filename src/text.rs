@@ -26,12 +26,41 @@ pub fn fmt_local(ms: i64, offset_h: i32) -> String {
     tz(offset_h).timestamp_millis_opt(ms).single().map_or_else(|| ms.to_string(), |d| d.format("%Y-%m-%d %H:%M").to_string())
 }
 
+/// What follows the opening quote of the string value of `key`, for a key of the outer object only: the same
+/// name deeper down (a plan step's `text` beside a reply's) is another field.
+fn value_of<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let b = json.as_bytes();
+    let (mut depth, mut i) = (0_usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if i >= b.len() {
+                    return None;
+                }
+                if depth == 1 && &json[start..i] == key {
+                    if let Some(v) = json[i + 1..].trim_start().strip_prefix(':') {
+                        return v.trim_start().strip_prefix('"');
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The string value of `key` in a JSON object that may still be streaming in (cut anywhere): what has
 /// arrived of it, decoded. `None` until the value's opening quote has arrived.
 pub fn partial_json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let at = json.find(&pat)? + pat.len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let rest = value_of(json, key)?;
     let mut out = String::new();
     let mut it = rest.chars().peekable();
     while let Some(c) = it.next() {
@@ -105,6 +134,12 @@ mod tests {
         assert_eq!(partial_json_str(r#"{"text":"ab\u30"#, "text").as_deref(), Some("ab"));
         assert_eq!(partial_json_str(r#"{"text":"ab\ud83d"#, "text").as_deref(), Some("ab"));
         assert_eq!(partial_json_str(r#"{"text":"ab\ud83d\ude0"#, "text").as_deref(), Some("ab"));
+        // only the outer object's key, whatever comes before it
+        let planned = r#"{"plan":[{"text":"step","status":"doing"}],"note":"a \"text\": {","text":"the answer"}"#;
+        assert_eq!(partial_json_str(planned, "text").as_deref(), Some("the answer"));
+        for i in 0..=planned.len() {
+            assert!("the answer".starts_with(&partial_json_str(&planned[..i], "text").unwrap_or_default()), "{i}");
+        }
         // every prefix decodes to a prefix of the whole
         let whole = partial_json_str(full, "text").unwrap();
         for i in 0..=full.len() {
