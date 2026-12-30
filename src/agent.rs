@@ -507,6 +507,9 @@ pub async fn run<C: Send, H: Hooks>(
             hooks.on_tool_result(c, &value, imgs.len());
             let text = value.to_string();
             let own = tools.get(&c.function.name).map_or(0, |t| t.result_chars());
+            // the loop's own run_code is no tool in the box; `code::cap` has sized its result already
+            #[cfg(feature = "code")]
+            let own = if code_defs.is_some() && c.function.name == crate::code::RUN_CODE { crate::code::MAX_OUTPUT + 1000 } else { own };
             let text = if cfg.max_result_chars > 0 { clip(&text, cfg.max_result_chars.max(own)) } else { text };
             msgs.push(Message::tool_result(&c.id, text));
             if !imgs.is_empty() {

@@ -25,7 +25,7 @@ use crate::toolsearch;
 pub const CPU_LIMIT: Duration = Duration::from_secs(10);
 pub const MEMORY_LIMIT: usize = 32 << 20;
 pub const MAX_CALLS: usize = 20;
-pub const MAX_OUTPUT: usize = 7000;
+pub const MAX_OUTPUT: usize = 80_000;
 /// Matches `tools.search()` returns.
 const FOUND: usize = 6;
 /// Empty lines before the program (`__body` in the prelude), to tell its stack frames from the prelude's.
