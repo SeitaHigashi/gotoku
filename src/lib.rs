@@ -13,6 +13,7 @@
 //! - [`context`]: clipping tool results, masking old observations to fit a token budget, and summarizing old turns
 //! - [`web`]: `web_search` (Brave; other services implement [`web::SearchService`]) and `web_fetch` restricted to public addresses
 //! - [`memory`]: a small SQLite memory store and its four tools
+//! - [`threads`]: a chat that hands heavy work to sub-threads (schemas, list line, finished note, reminder)
 //! - [`toolsearch`]: keyword search over tool definitions, to show a small model only the tools it needs
 //! - [`voice`]: a spoken conversation: words that arrive while the model thinks, replies cut into sentences to read out
 //! - [`speech`]: OpenAI-compatible `/audio/transcriptions` and `/audio/speech` (streamed PCM)
@@ -33,6 +34,7 @@ pub mod repair;
 pub mod speech;
 pub mod testing;
 pub mod text;
+pub mod threads;
 pub mod tool;
 pub mod toolsearch;
 #[cfg(feature = "voice")]
